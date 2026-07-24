@@ -1,6 +1,6 @@
 #pragma once
 
-#include "astrodyn/Vec2.hpp"
+#include "astrodyn/vec2.hpp"
 #include <string>
 
 namespace astrodyn {

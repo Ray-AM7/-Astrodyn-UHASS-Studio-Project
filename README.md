@@ -217,7 +217,12 @@ imgui-sfml v2.6
 SFML       2.6.1
 ```
 
-### Build
+#
+## Phase 3 reachability update
+
+The reachability engine now follows the Brain-Truffle-style compromise more closely: non-stop fuel-limited tracers, raw random/mixed firing, offspring/resampling, and sparse 4D phase-space density pruning. The active 4D grid is `(x, y, vx, vy)` by default; time/fuel bins are optional but disabled in the raw mode so the engine is not just a position-only ray visualizer. See `docs/brain_truffle_style_reachability.md`.
+
+## Build
 
 ```bash
 rm -rf build
@@ -264,3 +269,105 @@ Future development goals include:
 ## Project Direction
 
 Astrodyn Sim is intended to become a practical orbital maneuvering and trajectory sandbox, especially for rapid repositioning, finite-burn vehicle behavior, and propulsion-aware orbital operations. Phase 1 establishes the object model, visual interface, editable simulation state, and basic propagation engine needed for those later features.
+
+## Phase 3 merge: sandbox + reachability + Qt/OpenGL UI
+
+This branch keeps the original Phase 1 SFML/Dear ImGui sandbox and adds the Phase 3 reachability engine plus an optional Qt/OpenGL GUI.
+
+### Build core/examples
+
+```bash
+cmake -S . -B build
+cmake --build build
+./build/phase3_regression
+./build/phase3_low_energy_demo
+./build/phase3_reachability_demo
+```
+
+### Run the original Phase 1 app
+
+If SFML/OpenGL and the vendored ImGui files are available, CMake builds:
+
+```bash
+./build/astrodyn_app
+```
+
+### Run the new Qt/OpenGL app
+
+Install Qt6 development packages first:
+
+```bash
+sudo apt install -y qt6-base-dev libqt6opengl6-dev
+cmake -S . -B build
+cmake --build build
+./build/astrodyn_qt
+```
+
+The Qt app restores the Phase 1 controls in a tabbed dark-mode UI and adds reachability search, live/pruned tracer overlays, ranked route visualization/playback, CR3BP effective-potential overlays, Lagrange points, gateway seed curves, and WSB sampling.
+
+See `docs/phase3_merge_notes.md` for details.
+
+## Reachability engine controls
+
+The reachability engine now supports four control modes:
+
+- `CoastOnly`: passive propagation/debugging.
+- `ImpulsiveSpray`: random/biased impulse kicks with a delta-v budget.
+- `ContinuousThrust`: low-thrust tracer spacecraft with fuel/delta-v limits.
+- `MixedImpulseAndContinuous`: default Brain-Truffle-style route-discovery mode.
+
+For visible GUI behavior, use `Mixed impulse + continuous` with a nonzero continuous acceleration such as `0.02 m/s^2`. For more realistic electric propulsion, reduce the acceleration and increase the time horizon.
+
+If the GUI is slow, reduce initial tracers, lower max live/pruned points drawn, increase GUI update stride, disable pruned tracer display, or disable orbit trails.
+
+
+### Reachability filters, seeds, and route refinement
+
+The Qt reachability UI now separates:
+
+- **Search/filter mode**: broad discovery, flyby-only, ballistic/weak-capture-only, gateway/manifold-seeded-only, Lambert-like seeded, and explore-nearby-selected-route.
+- **Seed/guide toggles**: Oberth, flyby aimpoint, gateway, weak-capture, and Lambert-like route seeding.
+- **Ranking priorities**: ordered modular criteria such as miss distance, arrival speed, delta-v/fuel, time, burn count, flyby count, close approaches, temporary capture count, and gateway count.
+
+The Oberth seed now uses gravitational potential-well depth plus near-periapsis/closest-approach logic, rather than only rough distance. Target arrival velocity can also be entered relative to a selected reference body. After a search, ranked routes can be played back individually or together, and a selected route can be used as the seed for a narrower “explore nearby” search.
+
+
+## Phase 3 reachability reset
+
+The reachability engine now defaults to a cleaner raw spray model: fuel-limited tracer spacecraft, random impulsive kicks, continuous thrust arcs, offspring/resampling, and sparse phase-space grid pruning. The GUI hides the older Lambert/flyby/gateway/WSB seed modes for now; the only exposed optimization toggle is **Oberth-aware firing**, which concentrates stronger velocity-aligned firings near high-speed potential-well bottoms.
+
+The Qt reachability menu is divided into Starting set, Target/constraints, Raw grid/spray propulsion, Optimization, Route ranking, and Live visualization/performance. Use **sample along selected source orbit** for LEO searches so large tracer counts are distributed around the orbit instead of being pruned as duplicate phase-space points.
+
+See `docs/reachability_raw_spray_reset.md` for details.
+
+## Phase-space diagnostics update
+
+The Qt UI now includes a Phase / Diagnostics view and a dockable Diagnostics Controls panel. After running a reachability search, select a ranked route or live tracer preview to view potential/specific energy over time, x-vx phase-space slice, r-vr radial phase slice, and velocity-vs-radius plots. Live sparse 4D grid cells are shown as 2D projections in the phase plots.
+
+## Phase-space diagnostics update
+
+The Qt UI now includes a Phase / Diagnostics view plus dockable Reachability Controls and Diagnostics Controls panels. After running a reachability search, select a ranked route or live tracer preview to view potential/specific energy over time, x-vx phase-space slice, r-vr radial phase slice, and velocity-vs-radius plots. Live sparse 4D grid cells are shown as 2D projections in the phase plots.
+
+## Phase 3 update: reachability pruning modes
+
+The reachability engine now separates tracer propulsion, while-running pruning, and final route ranking.
+
+New pruning modes:
+
+- **Raw 4D density limiter**: default Brain-Truffle-style sparse phase-space pruning over `x,y,vx,vy`.
+- **Resource dominance**: same 4D cell keeps tracers with more remaining maneuver authority.
+- **Continuous boundary tracing**: sparse approximation of the continuous-thrust fastest-time boundary experiment.
+- **Mission-score pruning**: old target-oriented pruning behavior.
+
+See `docs/reachability_pruning_modes.md` for the distinction between continuous boundary tracing, random non-continuous spray, and final route ranking.
+
+
+## Phase 3 modular reachability update
+
+The reachability engine now separates tracer control, while-running pruning, and final route ranking. Continuous thrust can be configured as random finite arcs, long finite arcs, full continuous thrust, or pulse trains, so the same raw spray engine can produce impulse-like, finite-burn-like, and continuous-burn-like route families. Pruning can also run in inertial, body-relative, or body-pair rotating phase-grid frames. See `docs/reachability_modular_pruning_and_frames.md`.
+
+## Current trajectory-search refactor
+
+The former Phase 3 demo/test layer and disconnected low-energy tab have been removed. The reachability implementation now publishes a solver-agnostic `TrajectorySearchSummary2D`: feasible trajectory solutions, explicit constraint margins, objective values, provenance, Pareto status, and grouped trajectory families. The existing tracer/grid code is retained as a temporary internal generator while it is migrated toward event-driven children, multiple search augmenters, and high-fidelity refinement.
+
+See `docs/trajectory_search_refactor.md`.

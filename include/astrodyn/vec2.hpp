@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <ostream>
-#include <stdexcept>
 
 namespace astrodyn {
 
@@ -11,30 +10,90 @@ struct Vec2 {
     double y = 0.0;
 
     Vec2() = default;
-    Vec2(double x_in, double y_in) : x(x_in), y(y_in) {}
+    Vec2(double x_, double y_) : x(x_), y(y_) {}
 
-    Vec2 operator+(const Vec2& other) const { return {x + other.x, y + other.y}; }
-    Vec2 operator-(const Vec2& other) const { return {x - other.x, y - other.y}; }
-    Vec2 operator*(double scalar) const { return {x * scalar, y * scalar}; }
-    Vec2 operator/(double scalar) const {
-        if (scalar == 0.0) throw std::runtime_error("Vec2 divide by zero");
-        return {x / scalar, y / scalar};
+    Vec2 operator+(const Vec2& other) const {
+        return {x + other.x, y + other.y};
     }
 
-    Vec2& operator+=(const Vec2& other) { x += other.x; y += other.y; return *this; }
-    Vec2& operator-=(const Vec2& other) { x -= other.x; y -= other.y; return *this; }
-    Vec2& operator*=(double scalar) { x *= scalar; y *= scalar; return *this; }
+    Vec2 operator-(const Vec2& other) const {
+        return {x - other.x, y - other.y};
+    }
+
+    Vec2 operator-() const {
+        return {-x, -y};
+    }
+
+    Vec2 operator*(double s) const {
+        return {x * s, y * s};
+    }
+
+    Vec2 operator/(double s) const {
+        return {x / s, y / s};
+    }
+
+    Vec2& operator+=(const Vec2& other) {
+        x += other.x;
+        y += other.y;
+        return *this;
+    }
+
+    Vec2& operator-=(const Vec2& other) {
+        x -= other.x;
+        y -= other.y;
+        return *this;
+    }
+
+    Vec2& operator*=(double s) {
+        x *= s;
+        y *= s;
+        return *this;
+    }
+
+    Vec2& operator/=(double s) {
+        x /= s;
+        y /= s;
+        return *this;
+    }
 };
 
-Vec2 operator*(double scalar, const Vec2& v);
-double dot(const Vec2& a, const Vec2& b);
-double cross_z(const Vec2& a, const Vec2& b);
-double norm2(const Vec2& v);
-double norm(const Vec2& v);
-Vec2 unit(const Vec2& v);
-Vec2 rotate90_ccw(const Vec2& v);
-Vec2 rotate(const Vec2& v, double angle_rad);
+inline Vec2 operator*(double s, const Vec2& v) {
+    return {s * v.x, s * v.y};
+}
 
-std::ostream& operator<<(std::ostream& os, const Vec2& v);
+inline double dot(const Vec2& a, const Vec2& b) {
+    return a.x * b.x + a.y * b.y;
+}
+
+inline double cross_z(const Vec2& a, const Vec2& b) {
+    return a.x * b.y - a.y * b.x;
+}
+
+inline double norm2(const Vec2& v) {
+    return dot(v, v);
+}
+
+inline double norm(const Vec2& v) {
+    return std::sqrt(norm2(v));
+}
+
+inline Vec2 unit(const Vec2& v) {
+    const double n = norm(v);
+    if (n <= 0.0) return {0.0, 0.0};
+    return v / n;
+}
+
+inline Vec2 perpendicular_ccw(const Vec2& v) {
+    return {-v.y, v.x};
+}
+
+inline Vec2 perpendicular_cw(const Vec2& v) {
+    return {v.y, -v.x};
+}
+
+inline std::ostream& operator<<(std::ostream& os, const Vec2& v) {
+    os << "(" << v.x << ", " << v.y << ")";
+    return os;
+}
 
 } // namespace astrodyn

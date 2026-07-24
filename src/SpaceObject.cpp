@@ -107,7 +107,7 @@ void SpaceObject::pushTrailPoint() {
 
     trail_m_.push_back(r_m_);
 
-    constexpr std::size_t maxTrailPoints = 10000;
+    constexpr std::size_t maxTrailPoints = 4000;
     if (trail_m_.size() > maxTrailPoints) {
         trail_m_.erase(
             trail_m_.begin(),
