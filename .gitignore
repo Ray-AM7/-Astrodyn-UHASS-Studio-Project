@@ -17,3 +17,6 @@ outputs/figures/*.mp4
 
 __pycache__/
 *.pyc
+
+dist/
+CMakeUserPresets.json

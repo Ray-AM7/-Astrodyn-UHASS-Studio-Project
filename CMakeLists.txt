@@ -25,11 +25,31 @@ add_library(Meridian::Core ALIAS meridian_core)
 target_include_directories(meridian_core PUBLIC include)
 target_compile_features(meridian_core PUBLIC cxx_std_17)
 
-find_package(Qt6 QUIET COMPONENTS Widgets)
+find_package(Qt6 QUIET COMPONENTS Core Widgets)
 
 if(Qt6_FOUND)
-    add_executable(meridian app/qt/meridian.cpp)
+    if(WIN32)
+        add_executable(meridian WIN32 app/qt/meridian.cpp)
+    else()
+        add_executable(meridian app/qt/meridian.cpp)
+    endif()
+
     target_link_libraries(meridian PRIVATE Meridian::Core Qt6::Widgets)
+
+    # Install the desktop application into the root of the release package.
+    install(TARGETS meridian RUNTIME DESTINATION .)
+
+    # On Windows, let Qt collect the DLLs and platform plugins required by the
+    # executable. CPack uses this install tree for both the portable ZIP and
+    # the installer EXE.
+    if(WIN32)
+        qt_generate_deploy_app_script(
+            TARGET meridian
+            OUTPUT_SCRIPT meridian_deploy_script
+            NO_UNSUPPORTED_PLATFORM_ERROR
+        )
+        install(SCRIPT ${meridian_deploy_script})
+    endif()
 else()
     message(STATUS "Qt6 Widgets not found; the Meridian GUI will not be built.")
 endif()
@@ -51,3 +71,27 @@ if(BUILD_TESTING)
         COMMAND meridian_reachability_regression
     )
 endif()
+
+# Release packaging. On Windows this creates:
+#   - a portable ZIP containing Meridian.exe and its Qt runtime dependencies;
+#   - a one-file NSIS installer when NSIS is installed.
+set(CPACK_PACKAGE_NAME "Meridian")
+set(CPACK_PACKAGE_VENDOR "Meridian")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Spacecraft dynamics, maneuver exploration, and reachability analysis"
+)
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "Meridian")
+set(CPACK_PACKAGE_EXECUTABLES "meridian" "Meridian")
+
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP;NSIS")
+    set(CPACK_PACKAGE_FILE_NAME "Meridian-Windows-x64")
+    set(CPACK_NSIS_DISPLAY_NAME "Meridian")
+    set(CPACK_NSIS_PACKAGE_NAME "Meridian")
+    set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+    set(CPACK_NSIS_MODIFY_PATH OFF)
+    set(CPACK_CREATE_DESKTOP_LINKS "meridian")
+endif()
+
+include(CPack)

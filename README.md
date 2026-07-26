@@ -36,6 +36,15 @@ Choose a source state or distribute tracers along a valid osculating orbit, defi
 
 Load one or more archived routes into the same universe, replay them from their saved starting epoch, compare them in different reference frames, and inspect maneuver histories.
 
+## Download for Windows
+
+Windows users do not need CMake, Qt, or a compiler. Download the latest release and choose either:
+
+- **Installer:** run `Meridian-Windows-x64.exe`.
+- **Portable:** extract `Meridian-Windows-x64.zip` and double-click `meridian.exe`.
+
+Release packaging instructions are in [`docs/WINDOWS_RELEASE.md`](docs/WINDOWS_RELEASE.md).
+
 ## Build
 
 ### Requirements
