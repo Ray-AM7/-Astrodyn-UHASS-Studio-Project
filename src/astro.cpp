@@ -6,6 +6,10 @@
 
 namespace meridian {
 
+namespace {
+constexpr double PI = 3.141592653589793238462643383279502884;
+}
+
 static double clamp(double x, double lo, double hi) {
     return std::max(lo, std::min(hi, x));
 }
@@ -19,7 +23,7 @@ double escape_speed(double mu_m3_s2, double radius_m) {
 }
 
 double orbital_period(double mu_m3_s2, double semi_major_axis_m) {
-    return 2.0 * M_PI * std::sqrt((semi_major_axis_m * semi_major_axis_m * semi_major_axis_m) / mu_m3_s2);
+    return 2.0 * PI * std::sqrt((semi_major_axis_m * semi_major_axis_m * semi_major_axis_m) / mu_m3_s2);
 }
 
 double specific_energy(double mu_m3_s2, const State2D& state) {
@@ -64,7 +68,7 @@ OrbitalElements2D elements_from_state(double mu_m3_s2, const State2D& state) {
     if (e.eccentricity > 1e-10) {
         double cos_nu = clamp(dot(e_vec, state.r_m) / (e.eccentricity * r), -1.0, 1.0);
         double nu = std::acos(cos_nu);
-        if (dot(state.r_m, state.v_m_s) < 0.0) nu = 2.0 * M_PI - nu;
+        if (dot(state.r_m, state.v_m_s) < 0.0) nu = 2.0 * PI - nu;
         e.true_anomaly_rad = nu;
     } else {
         e.true_anomaly_rad = std::atan2(state.r_m.y, state.r_m.x);
@@ -104,7 +108,7 @@ HohmannResult hohmann_coplanar(double mu_m3_s2, double r1_m, double r2_m) {
     const double v_apo_transfer = std::sqrt(mu_m3_s2 * (2.0 / r2_m - 1.0 / a_transfer));
     h.dv1_m_s = v_peri_transfer - v1_circ;
     h.dv2_m_s = v2_circ - v_apo_transfer;
-    h.transfer_time_s = M_PI * std::sqrt((a_transfer * a_transfer * a_transfer) / mu_m3_s2);
+    h.transfer_time_s = PI * std::sqrt((a_transfer * a_transfer * a_transfer) / mu_m3_s2);
     h.total_dv_m_s = std::abs(h.dv1_m_s) + std::abs(h.dv2_m_s);
     return h;
 }
