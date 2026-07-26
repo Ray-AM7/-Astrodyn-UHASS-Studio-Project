@@ -979,11 +979,16 @@ void density_prune_cell(std::vector<ReachPath2D>& paths,
     for (std::size_t i : kept_indices) output.push_back(std::move(paths[i]));
 }
 
-void ensure_final_sample(ReachPath2D& p) {
-    if (p.samples.empty() || std::abs(p.samples.back().time_s - p.time_s) > EPS ||
+void ensure_final_sample(ReachPath2D& p, double epoch_s) {
+    // ReachPath2D::time_s is elapsed time from the search epoch, while every
+    // ReachSample2D timestamp is an absolute global epoch. Mixing those two
+    // conventions makes the last sample jump backward whenever a run starts
+    // after t=0, which breaks trajectory-viewer interpolation.
+    const double absolute_time_s = epoch_s + p.time_s;
+    if (p.samples.empty() || std::abs(p.samples.back().time_s - absolute_time_s) > EPS ||
         norm(p.samples.back().state.r_m - p.final_state.r_m) > 1e-6 ||
         norm(p.samples.back().state.v_m_s - p.final_state.v_m_s) > 1e-9) {
-        p.samples.push_back({p.time_s, p.final_state, p.remaining_delta_v_m_s, p.thrusted_last_step});
+        p.samples.push_back({absolute_time_s, p.final_state, p.remaining_delta_v_m_s, p.thrusted_last_step});
     }
 }
 
@@ -1550,15 +1555,15 @@ ReachabilitySearchResult2D run_reachability_search(const ReachabilityProblem2D& 
     for (auto& p : live) {
         update_metrics(p, c, bodies);
         p.classification = classify_reach_path(p);
-        ensure_final_sample(p);
+        ensure_final_sample(p, problem.epoch_s);
         if (p.success) out.successful_paths.push_back(std::move(p));
         else out.near_miss_paths.push_back(std::move(p));
     }
     for (auto& p : out.terminated_paths) {
         if (p.classification == "unclassified") p.classification = classify_reach_path(p);
-        ensure_final_sample(p);
+        ensure_final_sample(p, problem.epoch_s);
     }
-    for (auto& p : out.successful_paths) ensure_final_sample(p);
+    for (auto& p : out.successful_paths) ensure_final_sample(p, problem.epoch_s);
     std::sort(out.terminated_paths.begin(), out.terminated_paths.end(), near_miss_order);
     std::sort(out.near_miss_paths.begin(), out.near_miss_paths.end(), near_miss_order);
     if (c.max_saved_near_misses > 0 && out.near_miss_paths.size() > c.max_saved_near_misses) out.near_miss_paths.resize(c.max_saved_near_misses);

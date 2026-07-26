@@ -99,3 +99,7 @@ scripts/                Plotting and analysis utilities
 ## Current direction
 
 Planned development includes 3D and 6-DOF dynamics, stronger optimization and pruning, uncertainty-aware trajectory evaluation, navigation and state estimation, closed-loop guidance and control, higher-fidelity propulsion models, and broader validation against established astrodynamics tools.
+
+## Trajectory Viewer timing
+
+Archived trajectory samples use the same absolute global-time axis as the shared universe. Playback validates route epochs, preserves instantaneous pre/post-burn samples, disables collision mutation during observational replay, and restores the prior universe state when the viewer is closed.

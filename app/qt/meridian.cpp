@@ -73,6 +73,7 @@ struct ObjectRuntimeSnapshot {
 struct UniverseRuntimeSnapshot {
     double time_s = 0.0;
     bool paused = true;
+    bool collisions_enabled = true;
     int selected_index = -1;
     std::vector<ObjectRuntimeSnapshot> objects;
 };
@@ -1430,6 +1431,7 @@ private:
         UniverseRuntimeSnapshot snapshot;
         snapshot.time_s = app_.universe.timeS();
         snapshot.paused = app_.universe.paused;
+        snapshot.collisions_enabled = app_.universe.collisionsEnabled;
         snapshot.selected_index = app_.universe.selectedIndex();
         snapshot.objects.reserve(app_.universe.objects().size());
         for (const auto& object : app_.universe.objects()) {
@@ -1454,6 +1456,7 @@ private:
         }
         app_.universe.setTimeS(snapshot.time_s);
         app_.universe.paused = snapshot.paused;
+        app_.universe.collisionsEnabled = snapshot.collisions_enabled;
         if (!app_.universe.objects().empty())
             app_.universe.selectIndex(std::clamp(snapshot.selected_index, 0, static_cast<int>(app_.universe.objects().size()) - 1));
         rebuildObjects();
@@ -1791,6 +1794,25 @@ private:
             const std::uint64_t old_id = path.id;
             path.id = archive_next_id_++;
             if (path.parent_id == old_id) path.parent_id = 0;
+
+            // All replay samples use absolute global epochs. Repair any route
+            // produced by an older mixed elapsed/absolute timestamp path and
+            // keep the sample vector strictly ordered for interpolation.
+            const double expected_final_epoch = source.config.start_time_s + path.time_s;
+            if (!path.samples.empty()) {
+                auto& last = path.samples.back();
+                if (last.time_s + EPS < path.samples.front().time_s &&
+                    std::abs(last.time_s - path.time_s) < 1.0e-6 * std::max(1.0, std::abs(path.time_s))) {
+                    last.time_s = expected_final_epoch;
+                }
+                // Preserve equal-time pre/post impulse samples. Stable sorting
+                // keeps their physical order while repairing only backward time.
+                std::stable_sort(path.samples.begin(), path.samples.end(),
+                                 [](const ReachSample2D& a, const ReachSample2D& b) {
+                                     return a.time_s < b.time_s;
+                                 });
+            }
+
             archive_start_bodies_[path.id] = source.start_bodies;
             archive_start_states_[path.id] = source.start_state;
             archive_problems_[path.id] = problem;
@@ -1960,16 +1982,68 @@ private:
         have_pre_viewer_ = false;
     }
 
-    void loadPathsIntoViewer(const std::vector<ReachPath2D>& paths) {
-        if (paths.empty()) return;
+    void restorePreViewerVisibility() {
+        if (!have_pre_viewer_) return;
+        for (const auto& state : pre_viewer_.objects) {
+            auto it = std::find_if(app_.universe.objects().begin(), app_.universe.objects().end(),
+                                   [&](const auto& object) { return object->name() == state.name; });
+            if (it != app_.universe.objects().end()) (*it)->setVisible(state.visible);
+        }
+    }
+
+    static bool samplesMonotonic(const ReachPath2D& path) {
+        for (std::size_t i = 1; i < path.samples.size(); ++i)
+            if (path.samples[i].time_s + EPS < path.samples[i - 1].time_s) return false;
+        return true;
+    }
+
+    void loadPathsIntoViewer(const std::vector<ReachPath2D>& requested_paths) {
+        if (requested_paths.empty()) {
+            log("Trajectory Viewer: no archived trajectory is selected.");
+            return;
+        }
+
+        std::vector<ReachPath2D> paths = requested_paths;
+        for (auto& path : paths) {
+            if (path.samples.empty()) {
+                log(QString("Trajectory %1 has no recorded samples and cannot be replayed.").arg(path.id));
+                return;
+            }
+            if (!samplesMonotonic(path)) {
+                std::stable_sort(path.samples.begin(), path.samples.end(),
+                                 [](const ReachSample2D& a, const ReachSample2D& b) {
+                                     return a.time_s < b.time_s;
+                                 });
+            }
+        }
+
         const std::uint64_t base_id = paths.front().id;
         const auto body_it = archive_start_bodies_.find(base_id);
         const auto state_it = archive_start_states_.find(base_id);
         if (body_it == archive_start_bodies_.end() || state_it == archive_start_states_.end()) {
             log("Selected trajectory has no saved start snapshot.");
+            QMessageBox::warning(this, "Trajectory Viewer",
+                                 "The selected trajectory has no saved universe snapshot and cannot be replayed.");
             return;
         }
+
+        const double base_start = paths.front().samples.front().time_s;
+        for (const auto& path : paths) {
+            const auto snapshot = archive_start_bodies_.find(path.id);
+            if (snapshot == archive_start_bodies_.end() ||
+                std::abs(path.samples.front().time_s - base_start) > 1.0e-6) {
+                QMessageBox::warning(this, "Trajectory Viewer",
+                    "Selected trajectories come from incompatible start epochs or runs. "
+                    "Open trajectories from the same run together.");
+                return;
+            }
+        }
+
+        viewer_path_ids_.clear();
+        for (const auto& path : paths) viewer_path_ids_.push_back(path.id);
+
         removeReplayObjects();
+        restorePreViewerVisibility();
         for (const auto& body : body_it->second) {
             auto it = std::find_if(app_.universe.objects().begin(), app_.universe.objects().end(),
                                    [&](const auto& object) { return object->name() == body.name; });
@@ -1980,12 +2054,19 @@ private:
                 (*it)->setVisible(true);
             }
         }
+
+        // Hide the source template by name rather than by a stale object index.
         const auto problem_it = archive_problems_.find(base_id);
         if (problem_it != archive_problems_.end()) {
             const int source = problem_it->second.spacecraft_source_index;
-            if (source >= 0 && source < static_cast<int>(app_.universe.objects().size()))
-                app_.universe.objects()[source]->setVisible(false);
+            if (source >= 0 && source < static_cast<int>(problem_it->second.bodies.size())) {
+                const std::string source_name = problem_it->second.bodies[source].name;
+                auto source_object = std::find_if(app_.universe.objects().begin(), app_.universe.objects().end(),
+                                                  [&](const auto& object) { return object->name() == source_name; });
+                if (source_object != app_.universe.objects().end()) (*source_object)->setVisible(false);
+            }
         }
+
         displayed_ = paths;
         int first_replay_index = -1;
         for (const auto& path : paths) {
@@ -1993,33 +2074,50 @@ private:
             if (first_replay_index < 0) first_replay_index = index;
             auto& object = *app_.universe.objects()[index];
             object.setName("Reach tracer " + std::to_string(path.id));
-            const State2D start = path.samples.empty() ? state_it->second : path.samples.front().state;
+            const State2D start = path.samples.front().state;
             object.setPosition(start.r_m);
             object.setVelocity(start.v_m_s);
-            const double initial_budget = path.samples.empty()
-                ? std::max(1.0, path.remaining_delta_v_m_s + path.delta_v_used_m_s)
-                : std::max(1.0, path.samples.front().remaining_delta_v_m_s);
-            const double start_remaining = path.samples.empty()
-                ? path.remaining_delta_v_m_s : path.samples.front().remaining_delta_v_m_s;
-            const QColor start_color = deltaVColor(start_remaining / initial_budget, 255);
+            const double initial_budget = std::max(1.0, path.samples.front().remaining_delta_v_m_s);
+            const QColor start_color = deltaVColor(path.samples.front().remaining_delta_v_m_s / initial_budget, 255);
             object.setColor(start_color.red(), start_color.green(), start_color.blue());
             object.setDrawRadiusPx(1.5f);
             object.setCollisionEnabled(false);
             object.setGravityEnabled(false);
             object.clearTrail();
         }
-        viewer_start_time_ = paths.front().samples.empty() ? 0.0 : paths.front().samples.front().time_s;
+
+        viewer_start_time_ = base_start;
         viewer_end_time_ = viewer_start_time_;
-        for (const auto& path : paths) if (!path.samples.empty()) viewer_end_time_ = std::max(viewer_end_time_, path.samples.back().time_s);
+        for (const auto& path : paths)
+            viewer_end_time_ = std::max(viewer_end_time_, path.samples.back().time_s);
+
         app_.universe.setTimeS(viewer_start_time_);
         app_.universe.paused = true;
+        // Playback is observational. Physical collision resolution can mutate
+        // or remove the one shared universe's bodies and invalidate replay.
+        app_.universe.collisionsEnabled = false;
         viewer_playing_ = false;
-        if (paths.size() == 1 && first_replay_index >= 0) app_.universe.selectIndex(first_replay_index);
+        if (first_replay_index >= 0) app_.universe.selectIndex(first_replay_index);
         rebuildObjects();
         resetViewerBodyHistory();
         updateViewerFrame();
+
+        // Preserve the user's zoom and camera whenever the route is already in
+        // view. If it is completely off-screen, center once on the first tracer
+        // so opening the viewer cannot appear to do nothing.
+        if (first_replay_index >= 0 && view_) {
+            const Vec2 tracer_display = displayPoint(app_.universe.objects()[first_replay_index]->position());
+            const double visible_radius = 0.45 * std::max(view_->width(), view_->height()) * app_.meters_per_pixel;
+            if (norm(tracer_display - app_.center) > std::max(1.0, visible_radius))
+                app_.center = tracer_display;
+        }
+
         updateGlobalTimeDisplay();
         view_->update();
+        log(QString("Trajectory Viewer loaded %1 route(s), t=%2 to %3 days.")
+                .arg(paths.size())
+                .arg(viewer_start_time_ / DAY, 0, 'f', 5)
+                .arg(viewer_end_time_ / DAY, 0, 'f', 5));
     }
 
     void reloadViewerSelection() {

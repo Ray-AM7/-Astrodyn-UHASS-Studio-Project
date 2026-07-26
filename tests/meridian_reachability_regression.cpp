@@ -492,5 +492,53 @@ int main(){
         assert(basePlusEventBurns >= baseOnlyBurns);
     }
 
+
+    {
+        // Replay samples must remain on one absolute global-time axis even
+        // when the search begins after t=0. A mixed elapsed-time final sample
+        // makes the Trajectory Viewer interpolation jump backward or fail.
+        ReachabilityProblem2D delayed;
+        delayed.epoch_s = 1000.0;
+        delayed.initial_state = {{10.0, 20.0}, {2.0, -1.0}, 1.0};
+
+        ReachabilitySearchConfig2D c;
+        c.seed = 99;
+        c.start_time_s = 5000.0;
+        c.spawning.initial_mode = ReachInitialSpawnMode2D::SelectedState;
+        c.spawning.initial_tracers = 1;
+        c.spawning.enable_children = false;
+        c.spawning.selected_position_variation_m = 0.0;
+        c.spawning.selected_velocity_variation_m_s = 0.0;
+        c.constraints.max_time_s = 120.0;
+        c.constraints.max_delta_v_m_s = 0.0;
+        c.constraints.max_burns = 0;
+        c.constraints.target.position_m = {1.0e15, 1.0e15};
+        c.constraints.target.position_tolerance_m = 1.0;
+        c.pruning.mode = ReachPruneMode2D::None;
+        c.pruning.enable_density_evaluation = false;
+        c.pruning.remove_duplicates = false;
+        c.pruning.remove_energy_locked = false;
+        c.pruning.remove_boundary_interior = false;
+        c.pruning.terminate_on_impact = false;
+        ReachRegionResolution2D region;
+        region.kind = ReachRegionKind2D::Global;
+        region.dt_s = 30.0;
+        region.position_cell_m = 1000.0;
+        region.velocity_cell_m_s = 10.0;
+        region.time_cell_s = 30.0;
+        region.delta_v_step_m_s = 1.0;
+        region.refinement_radius_m = 1.0e12;
+        c.regions = {region};
+
+        const auto result = run_reachability_search(delayed, c);
+        assert(result.near_miss_paths.size() == 1);
+        const auto& path = result.near_miss_paths.front();
+        assert(path.samples.size() >= 2);
+        assert(std::abs(path.samples.front().time_s - c.start_time_s) < 1.0e-9);
+        for (std::size_t i = 1; i < path.samples.size(); ++i)
+            assert(path.samples[i].time_s + 1.0e-9 >= path.samples[i - 1].time_s);
+        assert(std::abs(path.samples.back().time_s - (c.start_time_s + path.time_s)) < 1.0e-9);
+    }
+
     std::cout<<"spawn regression ok\n";
 }
