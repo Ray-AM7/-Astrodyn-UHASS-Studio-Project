@@ -34,21 +34,40 @@ jobs:
             "C:\Program Files\NSIS\makensis.exe",
             "C:\ProgramData\chocolatey\bin\makensis.exe"
           )
-          $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          $makensis = $candidates |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+
           if (-not $makensis) {
             $makensis = Get-ChildItem "C:\ProgramData\chocolatey\lib" `
-              -Filter makensis.exe -File -Recurse -ErrorAction SilentlyContinue |
+              -Filter makensis.exe `
+              -File `
+              -Recurse `
+              -ErrorAction SilentlyContinue |
               Select-Object -First 1 -ExpandProperty FullName
           }
-          if (-not $makensis) { throw "NSIS installation did not provide makensis.exe." }
+
+          if (-not $makensis) {
+            throw "NSIS installation did not provide makensis.exe."
+          }
 
           $nsisDirectory = Split-Path -Parent $makensis
-          $nsisDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $nsisDirectory |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
           & $makensis /VERSION
 
       - name: Build, test, and create installer
         shell: powershell
         run: ./scripts/package_windows.ps1 -QtRoot "$env:QT_ROOT_DIR"
+
+      - name: Verify installer
+        shell: powershell
+        run: |
+          if (-not (Test-Path "dist/Meridian-Windows-x64.exe")) {
+            throw "The Meridian installer was not generated."
+          }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v6
@@ -57,20 +76,12 @@ jobs:
           path: dist/Meridian-Windows-x64.exe
           if-no-files-found: error
 
-      - name: Publish installer to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: powershell
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $installer = (Resolve-Path "dist/Meridian-Windows-x64.exe").Path
-
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $installer --clobber
-          } else {
-            gh release create $tag $installer `
-              --generate-notes `
-              --title "Meridian $tag"
-          }
+      - name: Create or update GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Meridian ${{ github.ref_name }}
+          files: dist/Meridian-Windows-x64.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          make_latest: true
