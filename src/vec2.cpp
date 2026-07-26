@@ -1,6 +1,6 @@
-#include "astrodyn/vec2.hpp"
+#include "meridian/vec2.hpp"
 
-namespace astrodyn {
+namespace meridian {
 
 Vec2 operator*(double scalar, const Vec2& v) { return v * scalar; }
 
@@ -31,4 +31,4 @@ std::ostream& operator<<(std::ostream& os, const Vec2& v) {
     return os;
 }
 
-} // namespace astrodyn
+} // namespace meridian

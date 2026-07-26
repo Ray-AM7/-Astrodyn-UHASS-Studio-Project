@@ -1,10 +1,10 @@
-#include "astrodyn/csv.hpp"
+#include "meridian/csv.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <stdexcept>
 
-namespace astrodyn {
+namespace meridian {
 
 void ensure_parent_dir(const std::string& path) {
     std::filesystem::path p(path);
@@ -27,4 +27,4 @@ void write_samples_csv(const std::string& path, const std::vector<SampleRow>& ro
     }
 }
 
-} // namespace astrodyn
+} // namespace meridian

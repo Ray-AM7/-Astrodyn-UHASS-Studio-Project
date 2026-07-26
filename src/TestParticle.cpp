@@ -1,7 +1,7 @@
-#include "astrodyn/TestParticle.hpp"
+#include "meridian/TestParticle.hpp"
 #include <algorithm>
 
-namespace astrodyn {
+namespace meridian {
 
 TestParticle::TestParticle(std::string name, Vec2 position_m, Vec2 velocity_m_s)
     : SpaceObject(std::move(name), SpaceObjectKind::TestParticle, position_m, velocity_m_s) {
@@ -53,4 +53,4 @@ int TestParticle::shapeId() const { return shapeId_; }
 TestParticleMode TestParticle::mode() const { return mode_; }
 void TestParticle::setMode(TestParticleMode mode) { mode_ = mode; }
 
-} // namespace astrodyn
+} // namespace meridian

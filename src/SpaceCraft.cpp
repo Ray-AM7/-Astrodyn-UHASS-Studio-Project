@@ -1,7 +1,7 @@
-#include "astrodyn/SpaceCraft.hpp"
+#include "meridian/SpaceCraft.hpp"
 #include <algorithm>
 
-namespace astrodyn {
+namespace meridian {
 
 SpaceCraft::SpaceCraft(std::string name, Vec2 position_m, Vec2 velocity_m_s)
     : SpaceObject(std::move(name), SpaceObjectKind::SpaceCraft, position_m, velocity_m_s) {
@@ -58,4 +58,4 @@ Vec2 SpaceCraft::sunVector() const { return sunVector_; }
 Vec2 SpaceCraft::earthVector() const { return earthVector_; }
 Vec2 SpaceCraft::starVector() const { return starVector_; }
 
-} // namespace astrodyn
+} // namespace meridian

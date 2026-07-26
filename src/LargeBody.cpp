@@ -1,7 +1,7 @@
-#include "astrodyn/LargeBody.hpp"
+#include "meridian/LargeBody.hpp"
 #include <algorithm>
 
-namespace astrodyn {
+namespace meridian {
 
 LargeBody::LargeBody(std::string name, Vec2 position_m, Vec2 velocity_m_s)
     : SpaceObject(std::move(name), SpaceObjectKind::LargeBody, position_m, velocity_m_s) {
@@ -48,4 +48,4 @@ void LargeBody::setAtmosphereRadiusM(double value) { atmosphereRadius_m_ = std::
 void LargeBody::setAtmosphereDensityKgM3(double value) { atmosphereDensity_kg_m3_ = std::max(0.0, value); }
 void LargeBody::setAverageTempK(double value) { averageTemp_K_ = std::max(0.0, value); }
 
-} // namespace astrodyn
+} // namespace meridian

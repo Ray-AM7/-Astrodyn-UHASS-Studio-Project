@@ -1,4 +1,4 @@
-#include "astrodyn/reachability/reachability.hpp"
+#include "meridian/reachability/reachability.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace astrodyn { namespace {
+namespace meridian { namespace {
 
 constexpr double EPS = 1e-9;
 constexpr double PI = 3.141592653589793238462643383279502884;
@@ -1643,4 +1643,4 @@ std::string classify_reach_path(const ReachPath2D& p) {
     return "exploratory";
 }
 
-} // namespace astrodyn
+} // namespace meridian

@@ -1,10 +1,10 @@
-#include "astrodyn/Universe.hpp"
+#include "meridian/Universe.hpp"
 #include <algorithm>
 #include <cmath>
 #include <random>
 #include <set>
 
-namespace astrodyn {
+namespace meridian {
 
 namespace {
 
@@ -723,4 +723,4 @@ void Universe::setTimeS(double time_s) {
     time_s_ = std::max(0.0, time_s);
 }
 
-} // namespace astrodyn
+} // namespace meridian

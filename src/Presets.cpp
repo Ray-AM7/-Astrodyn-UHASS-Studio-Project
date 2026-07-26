@@ -1,8 +1,8 @@
-#include "astrodyn/Presets.hpp"
+#include "meridian/Presets.hpp"
 #include <cmath>
 #include <memory>
 
-namespace astrodyn {
+namespace meridian {
 
 namespace {
 
@@ -379,4 +379,4 @@ void loadSolarSystemPreset(Universe& universe) {
     universe.spawnDistanceFromSelected_m = 1.0e10;
 }
 
-} // namespace astrodyn
+} // namespace meridian

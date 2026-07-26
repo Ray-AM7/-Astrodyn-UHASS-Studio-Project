@@ -1,8 +1,8 @@
-#include "astrodyn/body_catalog.hpp"
-#include "astrodyn/astro.hpp"
+#include "meridian/body_catalog.hpp"
+#include "meridian/astro.hpp"
 #include <cmath>
 
-namespace astrodyn {
+namespace meridian {
 
 namespace {
 
@@ -302,4 +302,4 @@ SandboxWorld2D make_earth_sandbox_preset() {
     return w;
 }
 
-} // namespace astrodyn
+} // namespace meridian

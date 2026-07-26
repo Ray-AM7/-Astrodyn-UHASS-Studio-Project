@@ -1,8 +1,8 @@
-#include "astrodyn/SmallBody.hpp"
+#include "meridian/SmallBody.hpp"
 #include <algorithm>
 #include <cmath>
 
-namespace astrodyn {
+namespace meridian {
 
 SmallBody::SmallBody(std::string name, Vec2 position_m, Vec2 velocity_m_s)
     : SpaceObject(std::move(name), SpaceObjectKind::SmallBody, position_m, velocity_m_s) {
@@ -47,4 +47,4 @@ double SmallBody::densityKgM3() const { return density_kg_m3_; }
 double SmallBody::iceContentFraction() const { return iceContent_fraction_; }
 double SmallBody::averageTempK() const { return averageTemp_K_; }
 
-} // namespace astrodyn
+} // namespace meridian

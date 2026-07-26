@@ -1,9 +1,9 @@
-#include "astrodyn/integrators.hpp"
+#include "meridian/integrators.hpp"
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 
-namespace astrodyn {
+namespace meridian {
 
 static Vec2 burn_direction(const State2D& state, const FiniteBurnCommand& burn) {
     switch (burn.direction_mode) {
@@ -105,4 +105,4 @@ void step_nbody_velocity_verlet(std::vector<Body2D>& bodies, double dt_s) {
     }
 }
 
-} // namespace astrodyn
+} // namespace meridian

@@ -1,9 +1,9 @@
-#include "astrodyn/SpaceObject.hpp"
+#include "meridian/SpaceObject.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 
-namespace astrodyn {
+namespace meridian {
 
 SpaceObject::SpaceObject(
     std::string name,
@@ -252,4 +252,4 @@ void SpaceObject::propagateRK4Simple(double dt_s, const ForceState& forces) {
     v_m_s_ += forces.acceleration_m_s2 * dt_s;
 }
 
-} // namespace astrodyn
+} // namespace meridian

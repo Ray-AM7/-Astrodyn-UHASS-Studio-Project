@@ -33,7 +33,7 @@ This revision keeps one shared `Universe` while separating transient reachabilit
 
 ## Regression coverage
 
-`reachability_spawn_regression` verifies:
+`meridian_reachability_regression` verifies:
 
 - selected-state seeding survives and preserves exact population with no pruning;
 - full-orbit seeding follows the source's bound osculating orbit;

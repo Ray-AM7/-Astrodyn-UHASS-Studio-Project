@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generic plotter for Astrodyn CSV files.
+Generic plotter for Meridian CSV files.
 Usage:
   python scripts/plot_csv.py outputs/csv/two_body_compare.csv --kind orbit
   python scripts/plot_csv.py outputs/csv/two_body_compare.csv --kind energy

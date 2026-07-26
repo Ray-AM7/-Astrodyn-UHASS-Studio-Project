@@ -1,10 +1,10 @@
-#include "astrodyn/astro.hpp"
+#include "meridian/astro.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
 
-namespace astrodyn {
+namespace meridian {
 
 static double clamp(double x, double lo, double hi) {
     return std::max(lo, std::min(hi, x));
@@ -144,4 +144,4 @@ SampleRow make_sample(double t_s, const std::string& object, const State2D& stat
     return row;
 }
 
-} // namespace astrodyn
+} // namespace meridian
