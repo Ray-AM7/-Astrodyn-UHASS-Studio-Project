@@ -54,6 +54,6 @@ The workflow:
 The stable direct-download URL is:
 
 ```text
-https://github.com/Ray-AM7/Astrodyn-UHASS-Studio-Project/releases/latest/download/Meridian-Windows-x64.exe
+https://github.com/Ray-AM7/Astrodyn-UHASS-Studio-Project/releases/latest/
 ```
 
