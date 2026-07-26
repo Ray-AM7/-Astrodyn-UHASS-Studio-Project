@@ -57,6 +57,7 @@ public:
 
     double timeS() const;
     void resetTime();
+    void setTimeS(double time_s);
 
     // Origin/barycenter.
     Vec2 barycenterPosition() const;

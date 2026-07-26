@@ -3,1787 +3,1644 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <random>
-#include <sstream>
+#include <set>
 #include <stdexcept>
 
-namespace astrodyn {
-namespace {
+namespace astrodyn { namespace {
 
-constexpr double SOFTENING_M = 1.0;
+constexpr double EPS = 1e-9;
+constexpr double PI = 3.141592653589793238462643383279502884;
 
 Vec2 safe_unit(Vec2 v) {
     const double n = norm(v);
-    if (n <= 1e-12) return {1.0, 0.0};
-    return v / n;
+    return n < EPS ? Vec2{1.0, 0.0} : v / n;
 }
-
-Vec2 rotate(Vec2 v, double angle_rad) {
-    const double c = std::cos(angle_rad);
-    const double s = std::sin(angle_rad);
-    return {c * v.x - s * v.y, s * v.x + c * v.y};
+Vec2 rotate(Vec2 v, double a) {
+    return {std::cos(a) * v.x - std::sin(a) * v.y,
+            std::sin(a) * v.x + std::cos(a) * v.y};
 }
-
-Vec2 interpolate_ephemeris_position(const ReachBody2D& b, double t_s) {
-    if (b.ephemeris_states.empty() || b.ephemeris_dt_s <= 0.0) return b.state.r_m;
-    if (t_s <= 0.0) return b.ephemeris_states.front().r_m;
-    const double f = t_s / b.ephemeris_dt_s;
-    const std::size_t i = static_cast<std::size_t>(std::floor(f));
-    if (i + 1 >= b.ephemeris_states.size()) return b.ephemeris_states.back().r_m;
-    const double a = f - static_cast<double>(i);
-    return (1.0 - a) * b.ephemeris_states[i].r_m + a * b.ephemeris_states[i + 1].r_m;
-}
-
-Vec2 interpolate_ephemeris_velocity(const ReachBody2D& b, double t_s) {
-    if (b.ephemeris_states.empty() || b.ephemeris_dt_s <= 0.0) return b.state.v_m_s;
-    if (t_s <= 0.0) return b.ephemeris_states.front().v_m_s;
-    const double f = t_s / b.ephemeris_dt_s;
-    const std::size_t i = static_cast<std::size_t>(std::floor(f));
-    if (i + 1 >= b.ephemeris_states.size()) return b.ephemeris_states.back().v_m_s;
-    const double a = f - static_cast<double>(i);
-    return (1.0 - a) * b.ephemeris_states[i].v_m_s + a * b.ephemeris_states[i + 1].v_m_s;
-}
-
-Vec2 body_position_at(const ReachBody2D& b, double t_s) {
-    if (!b.ephemeris_states.empty()) return interpolate_ephemeris_position(b, t_s);
-    if (b.fixed) return b.state.r_m;
-    return b.state.r_m + t_s * b.state.v_m_s;
-}
-
-Vec2 body_velocity_at(const ReachBody2D& b, double t_s) {
-    if (!b.ephemeris_states.empty()) return interpolate_ephemeris_velocity(b, t_s);
-    return b.fixed ? Vec2{0.0, 0.0} : b.state.v_m_s;
-}
-
-Vec2 referenced_position(const ReachabilityProblem2D& problem, const ReachTargetConstraint2D& target, double t_s) {
-    if (target.position_reference_body_index >= 0 && target.position_reference_body_index < static_cast<int>(problem.bodies.size())) {
-        return body_position_at(problem.bodies[target.position_reference_body_index], t_s) + target.position_m;
-    }
-    return target.position_m;
-}
-
-Vec2 referenced_velocity(const ReachabilityProblem2D& problem, const ReachTargetConstraint2D& target, double t_s) {
-    if (target.velocity_reference_body_index >= 0 && target.velocity_reference_body_index < static_cast<int>(problem.bodies.size())) {
-        return body_velocity_at(problem.bodies[target.velocity_reference_body_index], t_s) + target.velocity_m_s;
-    }
-    return target.velocity_m_s;
-}
-
-double gravitational_potential_specific(const std::vector<ReachBody2D>& bodies, const Vec2& r_m, double t_s) {
-    double phi = 0.0;
-    for (const auto& body : bodies) {
-        if (!body.gravity_enabled || body.mu_m3_s2 <= 0.0) continue;
-        const double d = std::max(1.0, norm(r_m - body_position_at(body, t_s)));
-        phi -= body.mu_m3_s2 / d;
-    }
-    return phi;
-}
-
-int strongest_reach_body_index_at_time(const std::vector<ReachBody2D>& bodies, const Vec2& position_m, double t_s) {
-    int best = -1;
-    double best_a = 0.0;
-    for (int i = 0; i < static_cast<int>(bodies.size()); ++i) {
-        const auto& b = bodies[i];
+Vec2 acceleration(const std::vector<ReachBody2D>& bodies, Vec2 r) {
+    Vec2 a{0.0, 0.0};
+    for (const auto& b : bodies) {
         if (!b.gravity_enabled || b.mu_m3_s2 <= 0.0) continue;
-        const double r2 = std::max(1.0, norm2(position_m - body_position_at(b, t_s)));
-        const double a = b.mu_m3_s2 / r2;
-        if (a > best_a) { best_a = a; best = i; }
-    }
-    return best;
-}
-
-int event_count(const ReachPath2D& path, ReachEventKind kind) {
-    int n = 0;
-    for (const auto& e : path.events) if (e.kind == kind) ++n;
-    return n;
-}
-
-Vec2 accel_from_bodies(const std::vector<ReachBody2D>& bodies, const Vec2& r_m, double t_s) {
-    Vec2 a{0.0, 0.0};
-    for (const auto& body : bodies) {
-        if (!body.gravity_enabled || body.mu_m3_s2 <= 0.0) continue;
-        const Vec2 dr = body_position_at(body, t_s) - r_m;
-        const double r2 = norm2(dr) + SOFTENING_M * SOFTENING_M;
-        const double r = std::sqrt(r2);
-        a += (body.mu_m3_s2 / (r2 * r)) * dr;
+        const Vec2 d = b.state.r_m - r;
+        const double q = norm2(d) + 1.0;
+        a += (b.mu_m3_s2 / (q * std::sqrt(q))) * d;
     }
     return a;
 }
-
-Vec2 accel_from_body_states(const std::vector<ReachBody2D>& bodies, const std::vector<State2D>& states, int subject_index) {
-    Vec2 a{0.0, 0.0};
-    const Vec2 r_m = states[static_cast<std::size_t>(subject_index)].r_m;
-    for (int i = 0; i < static_cast<int>(bodies.size()); ++i) {
-        if (i == subject_index) continue;
-        const auto& body = bodies[static_cast<std::size_t>(i)];
-        if (!body.gravity_enabled || body.mu_m3_s2 <= 0.0) continue;
-        const Vec2 dr = states[static_cast<std::size_t>(i)].r_m - r_m;
-        const double r2 = norm2(dr) + SOFTENING_M * SOFTENING_M;
-        const double r = std::sqrt(r2);
-        a += (body.mu_m3_s2 / (r2 * r)) * dr;
-    }
-    return a;
-}
-
-void precompute_body_ephemerides(ReachabilityProblem2D& problem, double max_time_s, double requested_dt_s) {
-    if (problem.bodies.empty()) return;
-    const double ephem_dt = std::clamp(std::max(30.0, requested_dt_s), 30.0, 1800.0);
-    const int steps = static_cast<int>(std::ceil(std::max(0.0, max_time_s) / ephem_dt));
-    if (steps <= 0) return;
-
-    std::vector<State2D> states;
-    states.reserve(problem.bodies.size());
-    for (const auto& b : problem.bodies) states.push_back(b.state);
-    for (auto& b : problem.bodies) {
-        b.ephemeris_states.clear();
-        b.ephemeris_states.reserve(static_cast<std::size_t>(steps + 1));
-        b.ephemeris_dt_s = ephem_dt;
-        b.ephemeris_states.push_back(b.state);
-    }
-
-    for (int step = 0; step < steps; ++step) {
-        std::vector<Vec2> a0(states.size(), Vec2{0.0, 0.0});
-        for (int i = 0; i < static_cast<int>(states.size()); ++i) {
-            if (problem.bodies[static_cast<std::size_t>(i)].fixed) continue;
-            a0[static_cast<std::size_t>(i)] = accel_from_body_states(problem.bodies, states, i);
-        }
-
-        std::vector<State2D> predicted = states;
-        for (int i = 0; i < static_cast<int>(states.size()); ++i) {
-            if (problem.bodies[static_cast<std::size_t>(i)].fixed) continue;
-            predicted[static_cast<std::size_t>(i)].r_m = states[static_cast<std::size_t>(i)].r_m + states[static_cast<std::size_t>(i)].v_m_s * ephem_dt + 0.5 * a0[static_cast<std::size_t>(i)] * ephem_dt * ephem_dt;
-        }
-
-        std::vector<Vec2> a1(states.size(), Vec2{0.0, 0.0});
-        for (int i = 0; i < static_cast<int>(states.size()); ++i) {
-            if (problem.bodies[static_cast<std::size_t>(i)].fixed) continue;
-            a1[static_cast<std::size_t>(i)] = accel_from_body_states(problem.bodies, predicted, i);
-        }
-
-        for (int i = 0; i < static_cast<int>(states.size()); ++i) {
-            if (!problem.bodies[static_cast<std::size_t>(i)].fixed) {
-                predicted[static_cast<std::size_t>(i)].v_m_s = states[static_cast<std::size_t>(i)].v_m_s + 0.5 * (a0[static_cast<std::size_t>(i)] + a1[static_cast<std::size_t>(i)]) * ephem_dt;
-            }
-            states[static_cast<std::size_t>(i)] = predicted[static_cast<std::size_t>(i)];
-            problem.bodies[static_cast<std::size_t>(i)].ephemeris_states.push_back(states[static_cast<std::size_t>(i)]);
+std::vector<Vec2> body_accelerations(const std::vector<ReachBody2D>& bodies,
+                                      const std::vector<Vec2>& positions) {
+    const int n = static_cast<int>(bodies.size());
+    std::vector<Vec2> out(n, {0.0, 0.0});
+    for (int i = 0; i < n; ++i) {
+        if (bodies[i].fixed || !bodies[i].affected_by_gravity) continue;
+        for (int j = 0; j < n; ++j) {
+            if (i == j || !bodies[j].gravity_enabled || bodies[j].mu_m3_s2 <= 0.0) continue;
+            const Vec2 d = positions[j] - positions[i];
+            const double q = norm2(d) + 1.0;
+            out[i] += (bodies[j].mu_m3_s2 / (q * std::sqrt(q))) * d;
         }
     }
-}
-
-State2D controlled_verlet_step(
-    const std::vector<ReachBody2D>& bodies,
-    const State2D& s,
-    double t_s,
-    double dt_s,
-    Vec2 control_accel_m_s2
-) {
-    // Large search dt values are useful for UI speed, but they are dangerous
-    // for gravity near Earth/Moon and for finite burns. Internally substep the
-    // physics so dt is a display/search-cadence knob, not a "teleport through
-    // gravity wells" knob.
-    constexpr double MAX_INTERNAL_DT_S = 180.0;
-    if (dt_s > MAX_INTERNAL_DT_S) {
-        const int n = std::max(1, static_cast<int>(std::ceil(dt_s / MAX_INTERNAL_DT_S)));
-        const double h = dt_s / static_cast<double>(n);
-        State2D cur = s;
-        double tt = t_s;
-        for (int i = 0; i < n; ++i) {
-            const Vec2 a0 = accel_from_bodies(bodies, cur.r_m, tt) + control_accel_m_s2;
-            State2D out = cur;
-            out.r_m = cur.r_m + cur.v_m_s * h + 0.5 * a0 * h * h;
-            const Vec2 a1 = accel_from_bodies(bodies, out.r_m, tt + h) + control_accel_m_s2;
-            out.v_m_s = cur.v_m_s + 0.5 * (a0 + a1) * h;
-            cur = out;
-            tt += h;
-        }
-        return cur;
-    }
-
-    const Vec2 a0 = accel_from_bodies(bodies, s.r_m, t_s) + control_accel_m_s2;
-    State2D out = s;
-    out.r_m = s.r_m + s.v_m_s * dt_s + 0.5 * a0 * dt_s * dt_s;
-    const Vec2 a1 = accel_from_bodies(bodies, out.r_m, t_s + dt_s) + control_accel_m_s2;
-    out.v_m_s = s.v_m_s + 0.5 * (a0 + a1) * dt_s;
     return out;
 }
 
-bool is_control_candidate(const SpaceObject& obj) {
-    return obj.kind() == SpaceObjectKind::SpaceCraft || obj.kind() == SpaceObjectKind::TestParticle;
+void step_bodies(std::vector<ReachBody2D>& bodies, double dt, PropagationMethod method) {
+    const int n = static_cast<int>(bodies.size());
+    std::vector<Vec2> r0(n), v0(n);
+    for (int i = 0; i < n; ++i) { r0[i]=bodies[i].state.r_m; v0[i]=bodies[i].state.v_m_s; }
+    if (method == PropagationMethod::SymplecticEuler) {
+        const auto a=body_accelerations(bodies,r0);
+        for(int i=0;i<n;++i){if(bodies[i].fixed)continue;v0[i]+=a[i]*dt;r0[i]+=v0[i]*dt;bodies[i].state.r_m=r0[i];bodies[i].state.v_m_s=v0[i];}
+        return;
+    }
+    if (method == PropagationMethod::VelocityVerlet) {
+        const auto a0=body_accelerations(bodies,r0);std::vector<Vec2> r1=r0;
+        for(int i=0;i<n;++i)if(!bodies[i].fixed)r1[i]=r0[i]+v0[i]*dt+0.5*a0[i]*dt*dt;
+        const auto a1=body_accelerations(bodies,r1);
+        for(int i=0;i<n;++i){if(bodies[i].fixed)continue;bodies[i].state.r_m=r1[i];bodies[i].state.v_m_s=v0[i]+0.5*(a0[i]+a1[i])*dt;}
+        return;
+    }
+    auto deriv=[&](const std::vector<Vec2>&r,const std::vector<Vec2>&v){std::vector<Vec2>dr(n),dv=body_accelerations(bodies,r);for(int i=0;i<n;++i){if(bodies[i].fixed){dr[i]={0,0};dv[i]={0,0};}else dr[i]=v[i];}return std::pair<std::vector<Vec2>,std::vector<Vec2>>(dr,dv);};
+    const auto [k1r,k1v]=deriv(r0,v0);std::vector<Vec2>r2(n),v2(n),r3(n),v3(n),r4(n),v4(n);
+    for(int i=0;i<n;++i){r2[i]=r0[i]+0.5*dt*k1r[i];v2[i]=v0[i]+0.5*dt*k1v[i];}
+    const auto [k2r,k2v]=deriv(r2,v2);for(int i=0;i<n;++i){r3[i]=r0[i]+0.5*dt*k2r[i];v3[i]=v0[i]+0.5*dt*k2v[i];}
+    const auto [k3r,k3v]=deriv(r3,v3);for(int i=0;i<n;++i){r4[i]=r0[i]+dt*k3r[i];v4[i]=v0[i]+dt*k3v[i];}
+    const auto [k4r,k4v]=deriv(r4,v4);for(int i=0;i<n;++i){if(bodies[i].fixed)continue;bodies[i].state.r_m=r0[i]+(dt/6.0)*(k1r[i]+2.0*k2r[i]+2.0*k3r[i]+k4r[i]);bodies[i].state.v_m_s=v0[i]+(dt/6.0)*(k1v[i]+2.0*k2v[i]+2.0*k3v[i]+k4v[i]);}
 }
 
-Vec2 prograde(const State2D& s) { return safe_unit(s.v_m_s); }
-Vec2 retrograde(const State2D& s) { return -1.0 * safe_unit(s.v_m_s); }
+std::vector<ReachBody2D> interpolate_bodies(const std::vector<ReachBody2D>&a,const std::vector<ReachBody2D>&b,double u){auto out=a;for(std::size_t i=0;i<out.size()&&i<b.size();++i){out[i].state.r_m=a[i].state.r_m+u*(b[i].state.r_m-a[i].state.r_m);out[i].state.v_m_s=a[i].state.v_m_s+u*(b[i].state.v_m_s-a[i].state.v_m_s);}return out;}
 
-bool hits_waypoint(const State2D& s, const ReachWaypoint2D& wp) {
-    if (norm(s.r_m - wp.position_m) > wp.position_tolerance_m) return false;
-    if (wp.require_velocity && norm(s.v_m_s - wp.velocity_m_s) > wp.velocity_tolerance_m_s) return false;
-    return true;
+State2D step_state_moving(const std::vector<ReachBody2D>&b0,const std::vector<ReachBody2D>&b1,const State2D&s,double dt,Vec2 control,PropagationMethod method){
+    State2D out=s;
+    if(method==PropagationMethod::SymplecticEuler){out.v_m_s+=(acceleration(b0,s.r_m)+control)*dt;out.r_m+=out.v_m_s*dt;return out;}
+    if(method==PropagationMethod::VelocityVerlet){const Vec2 a0=acceleration(b0,s.r_m)+control;out.r_m=s.r_m+s.v_m_s*dt+0.5*a0*dt*dt;const Vec2 a1=acceleration(b1,out.r_m)+control;out.v_m_s=s.v_m_s+0.5*(a0+a1)*dt;return out;}
+    const auto bh=interpolate_bodies(b0,b1,0.5);const Vec2 k1r=s.v_m_s,k1v=acceleration(b0,s.r_m)+control;const Vec2 k2r=s.v_m_s+0.5*dt*k1v,k2v=acceleration(bh,s.r_m+0.5*dt*k1r)+control;const Vec2 k3r=s.v_m_s+0.5*dt*k2v,k3v=acceleration(bh,s.r_m+0.5*dt*k2r)+control;const Vec2 k4r=s.v_m_s+dt*k3v,k4v=acceleration(b1,s.r_m+dt*k3r)+control;out.r_m=s.r_m+(dt/6.0)*(k1r+2.0*k2r+2.0*k3r+k4r);out.v_m_s=s.v_m_s+(dt/6.0)*(k1v+2.0*k2v+2.0*k3v+k4v);return out;
+}
+double gravity_strength(const ReachBody2D& body, Vec2 r) {
+    if (!body.gravity_enabled || body.mu_m3_s2 <= 0.0) return 0.0;
+    return body.mu_m3_s2 / std::max(1.0, norm2(r - body.state.r_m));
 }
 
-bool target_hit(const ReachabilityProblem2D& problem, const State2D& s, const ReachTargetConstraint2D& target, double t_s) {
-    const Vec2 desired_r = referenced_position(problem, target, t_s);
-    const Vec2 desired_v = referenced_velocity(problem, target, t_s);
-    if (norm(s.r_m - desired_r) > target.position_tolerance_m) return false;
-    if (target.require_velocity && norm(s.v_m_s - desired_v) > target.velocity_tolerance_m_s) return false;
-    return true;
+struct GravityInfluenceInfo {
+    int strongest = -1;
+    int second = -1;
+    double strongest_g = 0.0;
+    double second_g = 0.0;
+    std::vector<double> strengths;
+};
+
+GravityInfluenceInfo gravity_influences(const std::vector<ReachBody2D>& bodies, Vec2 r) {
+    GravityInfluenceInfo info;
+    info.strengths.resize(bodies.size(), 0.0);
+    for (int i = 0; i < static_cast<int>(bodies.size()); ++i) {
+        const double g = gravity_strength(bodies[i], r);
+        info.strengths[i] = g;
+        if (g > info.strongest_g) {
+            info.second = info.strongest;
+            info.second_g = info.strongest_g;
+            info.strongest = i;
+            info.strongest_g = g;
+        } else if (g > info.second_g) {
+            info.second = i;
+            info.second_g = g;
+        }
+    }
+    return info;
 }
 
-bool has_event(const ReachPath2D& path, ReachEventKind kind, int body_index = -9999) {
-    for (const auto& e : path.events) {
-        if (e.kind != kind) continue;
-        if (body_index != -9999 && e.body_index != body_index) continue;
-        return true;
+int strongest_body(const std::vector<ReachBody2D>& bodies, Vec2 r) {
+    return gravity_influences(bodies, r).strongest;
+}
+
+bool gravity_is_significant(const GravityInfluenceInfo& info, int body_index, double ratio) {
+    return body_index >= 0 && body_index < static_cast<int>(info.strengths.size()) &&
+           info.strongest_g > 0.0 && info.strengths[body_index] >= std::clamp(ratio, 0.0, 1.0) * info.strongest_g;
+}
+
+int active_gravity_body(const ReachabilitySearchConfig2D& c,
+                        const std::vector<ReachBody2D>& bodies,
+                        Vec2 r,
+                        int current,
+                        int preferred = -1) {
+    const auto info = gravity_influences(bodies, r);
+    if (info.strongest < 0) return -1;
+    const double significant = std::clamp(c.controls.gravity_significance_ratio, 0.0, 1.0);
+    if (current >= 0 && current < static_cast<int>(info.strengths.size()) && info.strengths[current] > 0.0) {
+        const double challenger_ratio = info.strongest_g / std::max(info.strengths[current], EPS);
+        if (gravity_is_significant(info, current, significant) &&
+            challenger_ratio < std::max(1.0, c.controls.gravity_field_switch_ratio))
+            return current;
+    }
+    // The user-selected source-orbit body seeds the initial field, but does
+    // not permanently override a genuinely stronger new gravity well.
+    if (current < 0 && preferred >= 0 && gravity_is_significant(info, preferred, significant)) return preferred;
+    return info.strongest;
+}
+
+int valid_reference_body(const ReachabilitySearchConfig2D& c,
+                         const std::vector<ReachBody2D>& bodies,
+                         const ReachPath2D& p) {
+    int preferred = p.reference_body_index;
+    if (preferred < 0) preferred = c.tracer_reference_body_index;
+    return active_gravity_body(c, bodies, p.final_state.r_m, p.active_gravity_field_index, preferred);
+}
+
+ReachRegionResolution2D region_for(const ReachabilitySearchConfig2D& c,
+                                   const std::vector<ReachBody2D>& bodies,
+                                   Vec2 r) {
+    ReachRegionResolution2D out;
+    if (!c.regions.empty()) out = c.regions.front();
+    const auto info = gravity_influences(bodies, r);
+    const double significant = std::clamp(c.controls.gravity_significance_ratio, 0.0, 1.0);
+    double nearest_significant = 1e300;
+    for (int i = 0; i < static_cast<int>(bodies.size()); ++i) {
+        if (!gravity_is_significant(info, i, significant)) continue;
+        nearest_significant = std::min(nearest_significant, norm(r - bodies[i].state.r_m));
+    }
+    for (const auto& q : c.regions) {
+        if (q.kind == ReachRegionKind2D::Encounter && nearest_significant < q.refinement_radius_m) return q;
+        if (q.kind == ReachRegionKind2D::LocalBody && nearest_significant < q.refinement_radius_m) out = q;
+        if (q.kind == ReachRegionKind2D::Interplanetary && nearest_significant > q.refinement_radius_m) out = q;
+    }
+    return out;
+}
+PhaseGridCellKey2D key_for(const ReachPath2D& p, const ReachRegionResolution2D& r) {
+    auto bin = [](double x, double w) { return static_cast<long long>(std::floor(x / std::max(w, EPS))); };
+    return {
+        bin(p.final_state.r_m.x, r.position_cell_m),
+        bin(p.final_state.r_m.y, r.position_cell_m),
+        bin(p.final_state.v_m_s.x, r.velocity_cell_m_s),
+        bin(p.final_state.v_m_s.y, r.velocity_cell_m_s),
+        bin(p.time_s, r.time_cell_s),
+        bin(p.remaining_delta_v_m_s, std::max(1.0, r.delta_v_step_m_s))
+    };
+}
+
+std::pair<Vec2, Vec2> target_state(const ReachTargetConstraint2D& t, const std::vector<ReachBody2D>& bodies) {
+    int ref = -1;
+    if (t.frame == ReachTargetFrame2D::ReferenceBodyRelative) ref = t.reference_body_index;
+    if (t.frame == ReachTargetFrame2D::TargetBodyRelative) ref = t.target_body_index;
+    if (ref >= 0 && ref < static_cast<int>(bodies.size())) {
+        // A surface-relative target is the whole physical surface, not an
+        // offset point. Center-relative targeting retains the user offset.
+        const Vec2 position_offset =
+            (t.frame == ReachTargetFrame2D::TargetBodyRelative &&
+             t.distance_origin == ReachTargetDistanceOrigin2D::BodySurface)
+                ? Vec2{0.0, 0.0} : t.position_m;
+        return {bodies[ref].state.r_m + position_offset,
+                bodies[ref].state.v_m_s + t.velocity_m_s};
+    }
+    return {t.position_m, t.velocity_m_s};
+}
+
+bool target_uses_body_surface(const ReachTargetConstraint2D& t,
+                              const std::vector<ReachBody2D>& bodies) {
+    return t.frame == ReachTargetFrame2D::TargetBodyRelative &&
+           t.distance_origin == ReachTargetDistanceOrigin2D::BodySurface &&
+           t.target_body_index >= 0 &&
+           t.target_body_index < static_cast<int>(bodies.size()) &&
+           bodies[t.target_body_index].radius_m > 0.0;
+}
+
+double target_position_error(const ReachTargetConstraint2D& t,
+                             const std::vector<ReachBody2D>& bodies,
+                             Vec2 tracer_position) {
+    const auto [target_r, target_v] = target_state(t, bodies);
+    (void)target_v;
+    const double center_distance = norm(tracer_position - target_r);
+    if (target_uses_body_surface(t, bodies)) {
+        return std::max(0.0, center_distance - bodies[t.target_body_index].radius_m);
+    }
+    return center_distance;
+}
+
+double target_intersection_radius(const ReachTargetConstraint2D& t,
+                                  const std::vector<ReachBody2D>& bodies) {
+    double radius = std::max(0.0, t.position_tolerance_m);
+    if (target_uses_body_surface(t, bodies)) radius += bodies[t.target_body_index].radius_m;
+    return radius;
+}
+
+struct UnitInterval {
+    bool valid = false;
+    double lo = 0.0;
+    double hi = 0.0;
+};
+
+UnitInterval inside_sphere_interval(Vec2 p0, Vec2 p1, double radius) {
+    const Vec2 d = p1 - p0;
+    const double a = dot(d, d);
+    const double b = 2.0 * dot(p0, d);
+    const double c = dot(p0, p0) - radius * radius;
+    if (a <= EPS) return c <= 0.0 ? UnitInterval{true, 0.0, 1.0} : UnitInterval{};
+    const double disc = b * b - 4.0 * a * c;
+    if (disc < 0.0) return c <= 0.0 ? UnitInterval{true, 0.0, 1.0} : UnitInterval{};
+    const double root = std::sqrt(std::max(0.0, disc));
+    double r0 = (-b - root) / (2.0 * a);
+    double r1 = (-b + root) / (2.0 * a);
+    if (r0 > r1) std::swap(r0, r1);
+    const double lo = std::max(0.0, r0);
+    const double hi = std::min(1.0, r1);
+    return lo <= hi + EPS ? UnitInterval{true, std::clamp(lo, 0.0, 1.0), std::clamp(hi, 0.0, 1.0)} : UnitInterval{};
+}
+
+State2D interpolate_state(const State2D& a, const State2D& b, double u) {
+    State2D out = a;
+    out.r_m = a.r_m + u * (b.r_m - a.r_m);
+    out.v_m_s = a.v_m_s + u * (b.v_m_s - a.v_m_s);
+    out.m_kg = a.m_kg + u * (b.m_kg - a.m_kg);
+    return out;
+}
+
+struct TargetCrossing {
+    bool hit = false;
+    double u = 1.0;
+    State2D state;
+    double miss_distance_m = 0.0;
+    double relative_speed_m_s = 0.0;
+};
+
+TargetCrossing first_target_crossing(const ReachTargetConstraint2D& t,
+                                     const std::vector<ReachBody2D>& bodies0,
+                                     const std::vector<ReachBody2D>& bodies1,
+                                     const State2D& state0,
+                                     const State2D& state1) {
+    const auto [target_r0, target_v0] = target_state(t, bodies0);
+    const auto [target_r1, target_v1] = target_state(t, bodies1);
+    UnitInterval position_interval = inside_sphere_interval(state0.r_m - target_r0,
+                                                            state1.r_m - target_r1,
+                                                            target_intersection_radius(t, bodies0));
+    if (!position_interval.valid) return {};
+    UnitInterval velocity_interval{true, 0.0, 1.0};
+    if (t.require_velocity) {
+        velocity_interval = inside_sphere_interval(state0.v_m_s - target_v0,
+                                                   state1.v_m_s - target_v1,
+                                                   std::max(0.0, t.velocity_tolerance_m_s));
+        if (!velocity_interval.valid) return {};
+    }
+    const double lo = std::max(position_interval.lo, velocity_interval.lo);
+    const double hi = std::min(position_interval.hi, velocity_interval.hi);
+    if (lo > hi + EPS) return {};
+    TargetCrossing out;
+    out.hit = true;
+    out.u = std::clamp(lo, 0.0, 1.0);
+    out.state = interpolate_state(state0, state1, out.u);
+    const auto bodies_at_hit = interpolate_bodies(bodies0, bodies1, out.u);
+    const auto [target_r, target_v] = target_state(t, bodies_at_hit);
+    out.miss_distance_m = target_position_error(t, bodies_at_hit, out.state.r_m);
+    out.relative_speed_m_s = norm(out.state.v_m_s - target_v);
+    return out;
+}
+
+struct ImpactCrossing {
+    bool hit = false;
+    double u = 1.0;
+    int body_index = -1;
+    State2D state;
+};
+
+ImpactCrossing first_impact_crossing(const std::vector<ReachBody2D>& bodies0,
+                                     const std::vector<ReachBody2D>& bodies1,
+                                     const State2D& state0,
+                                     const State2D& state1,
+                                     double min_altitude) {
+    ImpactCrossing out;
+    for (int i = 0; i < static_cast<int>(bodies0.size()) && i < static_cast<int>(bodies1.size()); ++i) {
+        const auto& b0 = bodies0[i];
+        if (!b0.collision_enabled || b0.radius_m <= 0.0) continue;
+        const UnitInterval interval = inside_sphere_interval(state0.r_m - b0.state.r_m,
+                                                             state1.r_m - bodies1[i].state.r_m,
+                                                             b0.radius_m + min_altitude);
+        if (!interval.valid || interval.lo >= out.u) continue;
+        out.hit = true;
+        out.u = interval.lo;
+        out.body_index = i;
+        out.state = interpolate_state(state0, state1, out.u);
+    }
+    return out;
+}
+
+void update_metrics(ReachPath2D& p, const ReachabilitySearchConfig2D& c, const std::vector<ReachBody2D>& bodies) {
+    const auto [target_r, target_v] = target_state(c.constraints.target, bodies);
+    p.miss_distance_m = target_position_error(c.constraints.target, bodies, p.final_state.r_m);
+    p.final_relative_speed_m_s = norm(p.final_state.v_m_s - target_v);
+    const bool currently_inside_target = p.miss_distance_m <= c.constraints.target.position_tolerance_m &&
+                (!c.constraints.target.require_velocity || p.final_relative_speed_m_s <= c.constraints.target.velocity_tolerance_m_s);
+    p.success = p.success || currently_inside_target;
+}
+bool collision(const std::vector<ReachBody2D>& bodies, const State2D& s, double min_altitude) {
+    for (const auto& b : bodies) {
+        if (!b.collision_enabled || b.radius_m <= 0.0) continue;
+        if (norm(s.r_m - b.state.r_m) <= b.radius_m + min_altitude) return true;
     }
     return false;
 }
 
-bool mandatory_waypoints_satisfied(const ReachPath2D& path, const ReachConstraints2D& constraints) {
-    for (const auto& wp : constraints.waypoints) {
-        if (!wp.required) continue;
-        bool hit = false;
-        for (const auto& e : path.events) {
-            if (e.kind == ReachEventKind::WaypointHit && e.label == wp.name) {
-                hit = true;
+double normalized_state_distance(const ReachPath2D& a, const ReachPath2D& b, const ReachRegionResolution2D& r) {
+    const double dr = norm(a.final_state.r_m - b.final_state.r_m) / std::max(r.position_cell_m, 1.0);
+    const double dv = norm(a.final_state.v_m_s - b.final_state.v_m_s) / std::max(r.velocity_cell_m_s, 1.0);
+    const double dt = std::abs(a.time_s - b.time_s) / std::max(r.time_cell_s, 1.0);
+    const double df = std::abs(a.remaining_delta_v_m_s - b.remaining_delta_v_m_s) / std::max(r.delta_v_step_m_s, 1.0);
+    return std::sqrt(dr*dr + dv*dv + 0.25*dt*dt + 0.25*df*df);
+}
+bool pareto_dominates(const ReachPath2D& a, const ReachPath2D& b, bool require_velocity) {
+    const bool no_worse = a.miss_distance_m <= b.miss_distance_m + EPS &&
+                          (!require_velocity || a.final_relative_speed_m_s <= b.final_relative_speed_m_s + EPS) &&
+                          a.delta_v_used_m_s <= b.delta_v_used_m_s + EPS &&
+                          a.time_s <= b.time_s + EPS;
+    const bool better = a.miss_distance_m + EPS < b.miss_distance_m ||
+                        (require_velocity && a.final_relative_speed_m_s + EPS < b.final_relative_speed_m_s) ||
+                        a.delta_v_used_m_s + EPS < b.delta_v_used_m_s ||
+                        a.time_s + EPS < b.time_s;
+    return no_worse && better;
+}
+
+struct OrbitalEventInfo {
+    int body_index = -1;
+    bool periapsis = false;
+    bool apoapsis = false;
+    bool periapsis_crossing = false;
+    bool apoapsis_crossing = false;
+    bool encounter = false;
+    bool target_window = false;
+    bool gravity_field_changed = false;
+    double radial_speed = 0.0;
+    double radius_m = 0.0;
+    double local_period_s = 86400.0;
+    // Smooth 0..1 opportunity measures. They are used only to ramp proposal
+    // probability; the stricter booleans above still decide whether an event
+    // may spend through the non-event fuel reserve.
+    double periapsis_proximity = 0.0;
+    double apoapsis_proximity = 0.0;
+    double encounter_proximity = 0.0;
+    double target_window_proximity = 0.0;
+};
+
+OrbitalEventInfo orbital_events(ReachPath2D& p,
+                                const ReachabilitySearchConfig2D& c,
+                                const std::vector<ReachBody2D>& bodies) {
+    OrbitalEventInfo e;
+    const int previous_field = p.active_gravity_field_index;
+    e.body_index = valid_reference_body(c, bodies, p);
+    p.active_gravity_field_index = e.body_index;
+    e.gravity_field_changed = previous_field >= 0 && e.body_index >= 0 && previous_field != e.body_index;
+
+    const auto influence = gravity_influences(bodies, p.final_state.r_m);
+    const double significance = std::clamp(c.controls.gravity_significance_ratio, 0.0, 1.0);
+
+    if (e.body_index >= 0) {
+        const Vec2 rel_r = p.final_state.r_m - bodies[e.body_index].state.r_m;
+        const Vec2 rel_v = p.final_state.v_m_s - bodies[e.body_index].state.v_m_s;
+        e.radius_m = norm(rel_r);
+        e.radial_speed = dot(rel_v, safe_unit(rel_r));
+        if (p.radial_speed_initialized) {
+            e.periapsis_crossing = p.previous_radial_speed_m_s < 0.0 && e.radial_speed >= 0.0;
+            e.apoapsis_crossing = p.previous_radial_speed_m_s > 0.0 && e.radial_speed <= 0.0;
+        }
+        p.previous_radial_speed_m_s = e.radial_speed;
+        p.radial_speed_initialized = true;
+
+        const double mu = bodies[e.body_index].mu_m3_s2;
+        const double eps = 0.5 * norm2(rel_v) - mu / std::max(e.radius_m, 1.0);
+        const double h = rel_r.x * rel_v.y - rel_r.y * rel_v.x;
+        if (mu > 0.0 && eps < 0.0 && std::abs(h) > EPS) {
+            const double a = -mu / (2.0 * eps);
+            const double ecc2 = std::max(0.0, 1.0 + 2.0 * eps * h * h / (mu * mu));
+            const double ecc = std::sqrt(ecc2);
+            e.local_period_s = 2.0 * PI * std::sqrt(std::max(1.0, a * a * a / mu));
+            if (ecc > 1.0e-3 && ecc < 1.0) {
+                const double rp = a * (1.0 - ecc);
+                const double ra = a * (1.0 + ecc);
+                const double radial_span = std::max(ra - rp, 0.05 * a);
+                const double window = std::max(1.0, c.controls.orbital_event_window_fraction * radial_span);
+                e.periapsis = e.periapsis_crossing || std::abs(e.radius_m - rp) <= window;
+                e.apoapsis = e.apoapsis_crossing || std::abs(e.radius_m - ra) <= window;
+
+                // Gaussian-like, user-adjustable apsis ramps. The ramp is
+                // deliberately broader before the event and narrower after it
+                // by default. It only adds proposal hazard; the base random
+                // proposal process remains active everywhere.
+                const double span = std::max(ra - rp, 1.0);
+                const double base_width = std::clamp(c.controls.event_ramp_width_fraction, 1.0e-4, 1.0);
+                const double sharpness = std::clamp(c.controls.event_ramp_sharpness, 0.5, 12.0);
+                const auto ramp = [&](double normalized_distance, bool before_event) {
+                    const double side_multiplier = before_event
+                        ? std::max(0.05, c.controls.event_ramp_before_multiplier)
+                        : std::max(0.05, c.controls.event_ramp_after_multiplier);
+                    const double sigma = std::max(1.0e-4, base_width * side_multiplier);
+                    const double z = std::max(0.0, normalized_distance) / sigma;
+                    return std::exp(-0.5 * std::pow(z, sharpness));
+                };
+                const double peri_distance = std::abs(e.radius_m - rp) / span;
+                const double apo_distance = std::abs(ra - e.radius_m) / span;
+                const bool before_periapsis = e.radial_speed < 0.0;
+                const bool before_apoapsis = e.radial_speed > 0.0;
+                e.periapsis_proximity = ramp(peri_distance, before_periapsis);
+                e.apoapsis_proximity = ramp(apo_distance, before_apoapsis);
+                if (e.periapsis_crossing) e.periapsis_proximity = 1.0;
+                if (e.apoapsis_crossing) e.apoapsis_proximity = 1.0;
+            } else {
+                // A nearly circular orbit has no distinct useful periapsis or
+                // apoapsis window. Only a genuine radial sign crossing counts.
+                e.periapsis = e.periapsis_crossing;
+                e.apoapsis = e.apoapsis_crossing;
+                e.periapsis_proximity = e.periapsis_crossing ? 1.0 : 0.0;
+                e.apoapsis_proximity = e.apoapsis_crossing ? 1.0 : 0.0;
+            }
+        } else {
+            e.periapsis = e.periapsis_crossing;
+            e.apoapsis = e.apoapsis_crossing;
+            e.periapsis_proximity = e.periapsis_crossing ? 1.0 : 0.0;
+            e.apoapsis_proximity = e.apoapsis_crossing ? 1.0 : 0.0;
+        }
+    }
+
+    // An encounter is entry into a different gravity body's meaningful local
+    // influence, not simply being close to the body already being orbited.
+    for (int i = 0; i < static_cast<int>(bodies.size()); ++i) {
+        if (i == e.body_index || !gravity_is_significant(influence, i, significance)) continue;
+        const double distance = norm(p.final_state.r_m - bodies[i].state.r_m);
+        const double threshold = c.spawning.encounter_spawn_radius_multiplier * std::max(1.0, bodies[i].radius_m);
+        const double distance_strength = threshold > 0.0
+            ? std::clamp((2.0 * threshold - distance) / threshold, 0.0, 1.0)
+            : 0.0;
+        const double gravity_fraction = influence.strongest_g > 0.0
+            ? influence.strengths[i] / influence.strongest_g : 0.0;
+        const double influence_strength = significance < 1.0
+            ? std::clamp((gravity_fraction - significance) / std::max(1.0 - significance, EPS), 0.0, 1.0)
+            : (gravity_fraction >= 1.0 ? 1.0 : 0.0);
+        e.encounter_proximity = std::max(e.encounter_proximity,
+                                         std::sqrt(distance_strength * influence_strength));
+        if (distance <= threshold) e.encounter = true;
+    }
+    e.encounter = e.encounter || e.gravity_field_changed;
+    if (e.gravity_field_changed) e.encounter_proximity = 1.0;
+
+    const auto [target_r, target_v] = target_state(c.constraints.target, bodies);
+    const Vec2 rel_target_r = p.final_state.r_m - target_r;
+    const Vec2 rel_target_v = p.final_state.v_m_s - target_v;
+    const double v2 = norm2(rel_target_v);
+    const double horizon = std::max(0.0, c.controls.target_window_horizon_s);
+    const double tca = v2 > EPS ? std::clamp(-dot(rel_target_r, rel_target_v) / v2, 0.0, horizon) : 0.0;
+    const double predicted_center_miss = norm(rel_target_r + tca * rel_target_v);
+    double predicted_error = predicted_center_miss;
+    if (c.constraints.target.frame == ReachTargetFrame2D::TargetBodyRelative &&
+        c.constraints.target.target_body_index >= 0 &&
+        c.constraints.target.target_body_index < static_cast<int>(bodies.size()) &&
+        norm(c.constraints.target.position_m) <= EPS) {
+        predicted_error = std::max(0.0, predicted_center_miss -
+                                        bodies[c.constraints.target.target_body_index].radius_m);
+    }
+    const double target_window_error = std::max(1.0, c.controls.target_window_distance_multiplier *
+                                                      c.constraints.target.position_tolerance_m);
+    const double current_target_error = target_position_error(c.constraints.target, bodies, p.final_state.r_m);
+    e.target_window = (tca > 0.0 && predicted_error <= target_window_error) ||
+                      current_target_error <= target_window_error;
+    const double miss_strength = std::clamp(1.0 - predicted_error / target_window_error, 0.0, 1.0);
+    const double current_strength = std::clamp(1.0 - current_target_error / target_window_error, 0.0, 1.0);
+    const double time_strength = horizon > 0.0 && tca > 0.0
+        ? std::clamp(1.0 - tca / horizon, 0.0, 1.0) : (current_strength > 0.0 ? 1.0 : 0.0);
+    e.target_window_proximity = std::max(current_strength,
+                                         miss_strength * (0.20 + 0.80 * time_strength));
+    return e;
+}
+
+bool event_guidance_enabled(const ReachabilitySearchConfig2D& c, const OrbitalEventInfo& e) {
+    const bool orbital = (c.controls.bias_mode == ReachBiasMode2D::OrbitalEvents ||
+                          c.controls.bias_mode == ReachBiasMode2D::Mixed) &&
+                         (e.periapsis || e.apoapsis);
+    const bool encounter_target = (c.controls.bias_mode == ReachBiasMode2D::EncounterTarget ||
+                                   c.controls.bias_mode == ReachBiasMode2D::Mixed) &&
+                                  (e.encounter || e.target_window);
+    return orbital || encounter_target;
+}
+
+bool should_burn_now(const ReachabilitySearchConfig2D& c,
+                     ReachPath2D& p,
+                     const OrbitalEventInfo& e,
+                     double dt,
+                     std::mt19937& rng) {
+    if (p.remaining_delta_v_m_s <= EPS ||
+        p.maneuvers.size() >= static_cast<std::size_t>(c.constraints.max_burns)) return false;
+    if (p.time_s - p.last_proposal_time_s < std::max(0.0, c.controls.burn_cooldown_s)) return false;
+
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const double step = std::abs(dt);
+    const double period = std::max(step, e.local_period_s);
+
+    // Interpret the user-facing base probability over one local orbit and
+    // convert it into a continuous-time Poisson hazard. This is the floor:
+    // event guidance can only add to it and can never reduce it.
+    const double base_per_orbit = std::clamp(c.controls.burn_attempt_probability, 0.0, 1.0);
+    const double finite_base = std::min(base_per_orbit, 1.0 - 1.0e-12);
+    const double base_hazard_per_second = -std::log1p(-finite_base) / period;
+
+    // Combine eligible event opportunities as an additive, non-negative
+    // hazard. We use the strongest weighted opportunity so simultaneous event
+    // labels do not accidentally multiply the rate without bound.
+    double weighted_opportunity = 0.0;
+    const auto consider = [&](double proximity, double weight) {
+        weighted_opportunity = std::max(weighted_opportunity,
+            std::clamp(proximity, 0.0, 1.0) * std::max(0.0, weight));
+    };
+    if (c.controls.bias_mode == ReachBiasMode2D::OrbitalEvents ||
+        c.controls.bias_mode == ReachBiasMode2D::Mixed) {
+        consider(e.periapsis_proximity, c.controls.periapsis_probability_multiplier);
+        consider(e.apoapsis_proximity, c.controls.apoapsis_probability_multiplier);
+    }
+    if (c.controls.bias_mode == ReachBiasMode2D::EncounterTarget ||
+        c.controls.bias_mode == ReachBiasMode2D::Mixed) {
+        consider(e.encounter_proximity, c.controls.encounter_probability_multiplier);
+        consider(e.target_window_proximity, c.controls.target_window_probability_multiplier);
+    }
+    weighted_opportunity = std::clamp(weighted_opportunity, 0.0, 1.0);
+
+    double event_hazard_per_second = 0.0;
+    const double event_peak_probability = std::clamp(c.controls.event_guidance_strength, 0.0, 1.0);
+    if (weighted_opportunity > 0.0 && event_peak_probability > 0.0) {
+        const double finite_event = std::min(event_peak_probability, 1.0 - 1.0e-12);
+        // The peak event probability is accumulated over a characteristic
+        // ramp duration. The separate ramp-width control shapes proximity; the
+        // strict event window remains reserved for fuel-policy decisions.
+        const double ramp_duration = std::max(step,
+            period * std::max(1.0e-4, c.controls.event_ramp_width_fraction));
+        const double peak_hazard = -std::log1p(-finite_event) / ramp_duration;
+        event_hazard_per_second = peak_hazard * weighted_opportunity;
+    }
+
+    double total_hazard = base_hazard_per_second + event_hazard_per_second;
+    if (p.novelty > c.pruning.novelty_state_fraction) total_hazard *= 1.15;
+    double probability = 1.0 - std::exp(-std::max(0.0, total_hazard) * step);
+
+    // Exact 100% settings remain deterministic at their respective peaks.
+    if (base_per_orbit >= 1.0 - EPS) probability = 1.0;
+    if (event_peak_probability >= 1.0 - EPS && weighted_opportunity >= 1.0 - 1.0e-9)
+        probability = 1.0;
+
+    const bool fire = u(rng) < std::clamp(probability, 0.0, 1.0);
+    if (fire) p.last_proposal_time_s = p.time_s;
+    return fire;
+}
+
+std::string proposal_reason(const OrbitalEventInfo& event, bool continuous) {
+    const char* suffix = continuous ? " continuous-thrust initiation" : " discrete-burn proposal";
+    const double best = std::max({event.periapsis_proximity, event.apoapsis_proximity,
+                                  event.encounter_proximity, event.target_window_proximity});
+    if (best > 0.0) {
+        if (best == event.periapsis_proximity) return std::string("periapsis-approach/Oberth") + suffix;
+        if (best == event.apoapsis_proximity) return std::string("apoapsis-approach/periapsis-shaping") + suffix;
+        if (best == event.encounter_proximity) return std::string("encounter-approach") + suffix;
+        return std::string("moving-target approach") + suffix;
+    }
+    return std::string("exploration") + suffix;
+}
+
+std::vector<Vec2> direction_proposals(const ReachabilitySearchConfig2D& c,
+                                      const ReachRegionResolution2D& r,
+                                      const std::vector<ReachBody2D>& bodies,
+                                      const ReachPath2D& p,
+                                      const OrbitalEventInfo& e,
+                                      int requested,
+                                      std::mt19937& rng) {
+    requested = std::max(1, requested > 0 ? requested : c.controls.direction_samples);
+    const int bi = e.body_index;
+    Vec2 rel_r{1.0, 0.0}, rel_v = p.final_state.v_m_s;
+    if (bi >= 0) {
+        rel_r = p.final_state.r_m - bodies[bi].state.r_m;
+        rel_v = p.final_state.v_m_s - bodies[bi].state.v_m_s;
+    }
+    const Vec2 pro = safe_unit(rel_v);
+    const Vec2 retro = -1.0 * pro;
+    const Vec2 outward = safe_unit(rel_r);
+    const Vec2 inward = -1.0 * outward;
+    const auto [target_r, target_v] = target_state(c.constraints.target, bodies);
+    (void)target_v;
+    const Vec2 toward_target = safe_unit(target_r - p.final_state.r_m);
+
+    if (c.controls.direction_mode == ReachDirectionMode2D::ProgradeRetrogradeOnly ||
+        c.controls.prograde_retrograde_only) {
+        std::vector<Vec2> dirs;
+        if (c.controls.allow_prograde) dirs.push_back(pro);
+        if (c.controls.allow_retrograde) dirs.push_back(retro);
+        if (dirs.empty()) dirs.push_back(pro);
+        return dirs;
+    }
+
+    std::vector<Vec2> guided;
+    if (e.periapsis || e.apoapsis) {
+        // Tangential options exploit the event; radial and target-directed
+        // options keep non-Hohmann families available.
+        guided = {pro, retro, outward, inward, toward_target};
+    } else if (e.encounter) {
+        guided = {pro, retro, toward_target, outward, inward};
+    } else if (e.target_window) {
+        guided = {toward_target, pro, retro, outward, inward};
+    }
+
+    std::vector<Vec2> dirs;
+    const int guided_quota = event_guidance_enabled(c, e)
+        ? std::clamp(static_cast<int>(std::lround(requested * std::clamp(c.controls.heuristic_fraction, 0.0, 1.0))), 1, requested)
+        : 0;
+    for (const auto& d : guided) {
+        if (static_cast<int>(dirs.size()) >= guided_quota) break;
+        dirs.push_back(safe_unit(d));
+    }
+
+    const double step = std::max(0.1, r.burn_angle_step_deg) * PI / 180.0;
+    const int grid_count = std::max(1, static_cast<int>(std::ceil(2.0 * PI / step)));
+    std::uniform_int_distribution<int> pick(0, grid_count - 1);
+    int attempts = 0;
+    while (static_cast<int>(dirs.size()) < requested && attempts++ < 20 * requested) {
+        const double theta = pick(rng) * 2.0 * PI / grid_count;
+        const Vec2 candidate{std::cos(theta), std::sin(theta)};
+        bool duplicate = false;
+        for (const auto& q : dirs) if (dot(candidate, safe_unit(q)) > 0.9995) { duplicate = true; break; }
+        if (!duplicate) dirs.push_back(candidate);
+    }
+    if (dirs.empty()) dirs.push_back(pro);
+    return dirs;
+}
+
+std::vector<double> magnitude_proposals(const ReachabilitySearchConfig2D& c,
+                                        const ReachRegionResolution2D& region,
+                                        const ReachPath2D& p,
+                                        const OrbitalEventInfo& event,
+                                        std::mt19937& rng) {
+    double step = region.delta_v_step_m_s;
+    if (!c.spawning.auto_reduce_local_burn_step && region.kind != ReachRegionKind2D::Global && !c.regions.empty()) {
+        step = c.regions.front().delta_v_step_m_s;
+    }
+    step = std::max(step, EPS);
+
+    double available = p.remaining_delta_v_m_s;
+    if (!event_guidance_enabled(c, event)) {
+        const double original_budget = p.remaining_delta_v_m_s + p.delta_v_used_m_s;
+        const double reserve = std::clamp(c.controls.non_event_delta_v_reserve_fraction, 0.0, 1.0) * original_budget;
+        const double spendable_above_reserve = std::max(0.0, p.remaining_delta_v_m_s - reserve);
+        const double single_burn_cap = std::clamp(c.controls.non_event_max_burn_fraction, 0.0, 1.0) * original_budget;
+        available = std::min(available, std::min(spendable_above_reserve, single_burn_cap));
+    }
+
+    const int levels = static_cast<int>(std::floor(available / step + EPS));
+    const int minimum_level = std::max(1, static_cast<int>(std::ceil(c.controls.min_delta_v_per_burn_m_s / step - EPS)));
+    if (levels < minimum_level) return {};
+    std::vector<double> out;
+    if (c.spawning.spawn_each_delta_v_step) {
+        for (int k = minimum_level; k <= levels; ++k) out.push_back(k * step);
+    } else {
+        std::uniform_int_distribution<int> pick(minimum_level, levels);
+        std::set<int> chosen;
+        const int count = std::min(levels - minimum_level + 1, std::max(1, c.spawning.children_per_spawn));
+        chosen.insert(minimum_level);
+        while (static_cast<int>(chosen.size()) < count) chosen.insert(pick(rng));
+        for (int k : chosen) out.push_back(k * step);
+    }
+    return out;
+}
+
+
+int orbital_direction_sign(const ReachabilitySearchConfig2D& c,
+                           const ReachPath2D& p,
+                           const std::vector<ReachBody2D>& bodies,
+                           int body_index,
+                           Vec2 chosen_direction) {
+    if (c.controls.direction_mode != ReachDirectionMode2D::ProgradeRetrogradeOnly &&
+        !c.controls.prograde_retrograde_only) return 0;
+    Vec2 rel_v = p.final_state.v_m_s;
+    if (body_index >= 0 && body_index < static_cast<int>(bodies.size()))
+        rel_v -= bodies[body_index].state.v_m_s;
+    return dot(safe_unit(chosen_direction), safe_unit(rel_v)) >= 0.0 ? 1 : -1;
+}
+
+Vec2 continuous_control_direction(const ReachabilitySearchConfig2D& c,
+                                  const ReachPath2D& p,
+                                  const std::vector<ReachBody2D>& bodies,
+                                  int body_index) {
+    if (p.continuous_orbital_direction_sign != 0) {
+        Vec2 rel_v = p.final_state.v_m_s;
+        if (body_index >= 0 && body_index < static_cast<int>(bodies.size()))
+            rel_v -= bodies[body_index].state.v_m_s;
+        return static_cast<double>(p.continuous_orbital_direction_sign) * safe_unit(rel_v);
+    }
+    return safe_unit(p.continuous_thrust_direction);
+}
+
+std::vector<double> continuous_acceleration_proposals(const ReachabilitySearchConfig2D& c) {
+    if (c.controls.lock_continuous_acceleration) {
+        return {std::max(0.0, c.controls.continuous_thrust_accel_m_s2)};
+    }
+    const double lo = std::max(0.0, std::min(c.controls.continuous_accel_min_m_s2,
+                                             c.controls.continuous_accel_max_m_s2));
+    const double hi = std::max(lo, std::max(c.controls.continuous_accel_min_m_s2,
+                                            c.controls.continuous_accel_max_m_s2));
+    const double step = std::max(EPS, c.controls.continuous_accel_step_m_s2);
+    std::vector<double> out;
+    for (double a = lo; a <= hi + 0.5 * step; a += step) out.push_back(std::min(a, hi));
+    if (out.empty()) out.push_back(lo);
+    return out;
+}
+
+struct BoundOrbitGeometry {
+    bool valid = false;
+    double mu = 0.0;
+    double p = 0.0;
+    double eccentricity = 0.0;
+    double periapsis_angle = 0.0;
+    double specific_energy = 0.0;
+};
+
+BoundOrbitGeometry bound_orbit_geometry(const State2D& source,
+                                         const ReachBody2D& body,
+                                         double min_altitude_m) {
+    BoundOrbitGeometry g;
+    g.mu = body.mu_m3_s2;
+    if (g.mu <= 0.0) return g;
+    const Vec2 r = source.r_m - body.state.r_m;
+    const Vec2 v = source.v_m_s - body.state.v_m_s;
+    const double radius = norm(r);
+    if (radius <= body.radius_m + min_altitude_m || radius <= EPS) return g;
+    const double h = r.x * v.y - r.y * v.x;
+    if (std::abs(h) <= EPS) return g;
+    g.specific_energy = 0.5 * norm2(v) - g.mu / radius;
+    if (!(g.specific_energy < 0.0)) return g;
+    const Vec2 evec = (((norm2(v) - g.mu / radius) * r) - dot(r, v) * v) / g.mu;
+    g.eccentricity = norm(evec);
+    if (!(g.eccentricity < 1.0 - 1e-10)) return g;
+    g.p = h * h / g.mu;
+    if (!(g.p > 0.0)) return g;
+    g.periapsis_angle = g.eccentricity > 1e-8 ? std::atan2(evec.y, evec.x)
+                                                  : std::atan2(r.y, r.x);
+    const double periapsis = g.p / (1.0 + g.eccentricity);
+    if (periapsis <= body.radius_m + min_altitude_m) return g;
+    g.valid = true;
+    return g;
+}
+
+State2D state_on_bound_orbit(const BoundOrbitGeometry& g,
+                             const ReachBody2D& body,
+                             double true_anomaly) {
+    const double denom = 1.0 + g.eccentricity * std::cos(true_anomaly);
+    const double radius = g.p / std::max(denom, 1e-12);
+    const Vec2 r_pf{radius * std::cos(true_anomaly), radius * std::sin(true_anomaly)};
+    const double speed_scale = std::sqrt(g.mu / g.p);
+    const Vec2 v_pf{-speed_scale * std::sin(true_anomaly),
+                    speed_scale * (g.eccentricity + std::cos(true_anomaly))};
+    State2D s;
+    s.r_m = body.state.r_m + rotate(r_pf, g.periapsis_angle);
+    s.v_m_s = body.state.v_m_s + rotate(v_pf, g.periapsis_angle);
+    return s;
+}
+
+
+bool osculating_conic_avoids_body(const State2D& state,
+                                   const ReachBody2D& body,
+                                   double min_altitude_m) {
+    if (body.mu_m3_s2 <= 0.0) return true;
+    const Vec2 r = state.r_m - body.state.r_m;
+    const Vec2 v = state.v_m_s - body.state.v_m_s;
+    const double radius = norm(r);
+    const double minimum_radius = body.radius_m + min_altitude_m;
+    if (radius <= minimum_radius || radius <= EPS) return false;
+    const double h = r.x * v.y - r.y * v.x;
+    if (std::abs(h) <= EPS) {
+        // A nearly radial state is safe only when it is moving outward.
+        return dot(r, v) >= 0.0;
+    }
+    const Vec2 evec = (((norm2(v) - body.mu_m3_s2 / radius) * r) - dot(r, v) * v) /
+                      body.mu_m3_s2;
+    const double eccentricity = norm(evec);
+    const double p = h * h / body.mu_m3_s2;
+    if (!(p > 0.0) || !std::isfinite(eccentricity)) return false;
+    const double periapsis = p / std::max(1.0 + eccentricity, EPS);
+    return periapsis > minimum_radius;
+}
+
+State2D safe_initial_state_variation(const State2D& base,
+                                     Vec2 position_delta,
+                                     Vec2 velocity_delta,
+                                     const ReachBody2D* central_body,
+                                     double min_altitude_m) {
+    State2D candidate = base;
+    candidate.r_m += position_delta;
+    candidate.v_m_s += velocity_delta;
+    if (!central_body) return candidate;
+
+    // Only constrain a source that is already on a safe bound orbit. This
+    // leaves deliberately unbound selected-state searches unchanged.
+    if (!bound_orbit_geometry(base, *central_body, min_altitude_m).valid)
+        return candidate;
+    if (osculating_conic_avoids_body(candidate, *central_body, min_altitude_m))
+        return candidate;
+
+    // Pull the requested perturbation back toward the safe source state. A
+    // short bisection retains as much variation as possible without creating
+    // an initial osculating orbit that intersects the central body.
+    double safe_scale = 0.0;
+    double unsafe_scale = 1.0;
+    for (int iteration = 0; iteration < 36; ++iteration) {
+        const double scale = 0.5 * (safe_scale + unsafe_scale);
+        State2D test = base;
+        test.r_m += scale * position_delta;
+        test.v_m_s += scale * velocity_delta;
+        if (osculating_conic_avoids_body(test, *central_body, min_altitude_m))
+            safe_scale = scale;
+        else
+            unsafe_scale = scale;
+    }
+    candidate = base;
+    candidate.r_m += safe_scale * position_delta;
+    candidate.v_m_s += safe_scale * velocity_delta;
+    return candidate;
+}
+
+bool initial_action_preserves_safe_orbit(const ReachPath2D& path,
+                                         Vec2 equivalent_delta_v,
+                                         const std::vector<ReachBody2D>& bodies,
+                                         const ReachabilitySearchConfig2D& config) {
+    if (!path.maneuvers.empty()) return true;
+    int body_index = path.reference_body_index;
+    if (body_index < 0 || body_index >= static_cast<int>(bodies.size()))
+        body_index = config.tracer_reference_body_index;
+    if (body_index < 0 || body_index >= static_cast<int>(bodies.size())) return true;
+    const ReachBody2D& body = bodies[body_index];
+    if (!bound_orbit_geometry(path.final_state, body, config.constraints.min_altitude_m).valid)
+        return true;
+    State2D post_action = path.final_state;
+    post_action.v_m_s += equivalent_delta_v;
+    return osculating_conic_avoids_body(post_action, body, config.constraints.min_altitude_m);
+}
+
+Vec2 deterministic_velocity_perturbation(std::size_t i,
+                                         std::size_t count,
+                                         double max_magnitude) {
+    if (i == 0 || count <= 1 || max_magnitude <= 0.0) return {0.0, 0.0};
+    constexpr double GOLDEN_ANGLE = 2.39996322972865332;
+    const double fraction = static_cast<double>(i) / static_cast<double>(count - 1);
+    const double magnitude = max_magnitude * std::sqrt(std::clamp(fraction, 0.0, 1.0));
+    const double angle = GOLDEN_ANGLE * static_cast<double>(i);
+    return magnitude * Vec2{std::cos(angle), std::sin(angle)};
+}
+
+bool energy_locked(const ReachPath2D& p, const ReachabilitySearchConfig2D& c, const std::vector<ReachBody2D>& bodies) {
+    if (p.remaining_delta_v_m_s > EPS) return false;
+    const int bi = valid_reference_body(c, bodies, p);
+    if (bi < 0 || bodies[bi].mu_m3_s2 <= 0.0) return false;
+    const Vec2 rr = p.final_state.r_m - bodies[bi].state.r_m;
+    const Vec2 vv = p.final_state.v_m_s - bodies[bi].state.v_m_s;
+    const double r = norm(rr);
+    const double mu = bodies[bi].mu_m3_s2;
+    const double eps = 0.5 * norm2(vv) - mu / std::max(r, 1.0);
+    if (eps >= 0.0) return false;
+    const double a = -mu / (2.0 * eps);
+    const double h = rr.x * vv.y - rr.y * vv.x;
+    const double ecc2 = std::max(0.0, 1.0 + 2.0 * eps * h * h / (mu * mu));
+    const double apo = a * (1.0 + std::sqrt(ecc2));
+    const auto [target_r, target_v] = target_state(c.constraints.target, bodies);
+    (void)target_v;
+    const double target_radius = norm(target_r - bodies[bi].state.r_m);
+    return target_radius > apo + c.constraints.target.position_tolerance_m;
+}
+
+void density_prune_cell(std::vector<ReachPath2D>& paths,
+                        const ReachabilitySearchConfig2D& c,
+                        const ReachRegionResolution2D& region,
+                        const std::vector<ReachBody2D>& bodies,
+                        PhaseGridCellStats2D& stats,
+                        std::size_t& pruned_total,
+                        std::vector<ReachPath2D>& output,
+                        std::vector<ReachPath2D>& terminated) {
+    if (!c.pruning.enable_density_evaluation || c.pruning.mode == ReachPruneMode2D::None || static_cast<int>(paths.size()) < c.pruning.cell_density_threshold) {
+        for (auto& p : paths) output.push_back(std::move(p));
+        return;
+    }
+    ++stats.density_evaluations;
+
+    // Compute nearest-neighbor novelty before deciding anything.
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        double nearest = std::numeric_limits<double>::infinity();
+        for (std::size_t j = 0; j < paths.size(); ++j) {
+            if (i == j) continue;
+            nearest = std::min(nearest, normalized_state_distance(paths[i], paths[j], region));
+        }
+        paths[i].novelty = std::isfinite(nearest) ? nearest : 1.0;
+        paths[i].energy_locked = c.pruning.remove_energy_locked && energy_locked(paths[i], c, bodies);
+    }
+
+    // Preserve the local Pareto front independently of density.
+    std::vector<bool> pareto(paths.size(), true);
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        for (std::size_t j = 0; j < paths.size(); ++j) {
+            if (i != j && pareto_dominates(paths[j], paths[i], c.constraints.target.require_velocity)) {
+                pareto[i] = false;
                 break;
             }
         }
-        if (!hit) return false;
-    }
-    return true;
-}
-
-double metric_value(const ReachPath2D& p, ReachRankMetric2D metric) {
-    switch (metric) {
-        case ReachRankMetric2D::MissDistance: return p.miss_distance_m;
-        case ReachRankMetric2D::ArrivalRelativeSpeed: return p.final_relative_speed_m_s;
-        case ReachRankMetric2D::DeltaVUsed: return p.delta_v_used_m_s;
-        case ReachRankMetric2D::PropellantUsed: return p.propellant_used_kg;
-        case ReachRankMetric2D::TimeOfFlight: return p.time_s;
-        case ReachRankMetric2D::BurnCount: return static_cast<double>(p.maneuvers.size());
-        case ReachRankMetric2D::FlybyCount: return static_cast<double>(event_count(p, ReachEventKind::Flyby));
-        case ReachRankMetric2D::CloseApproachCount: return static_cast<double>(event_count(p, ReachEventKind::CloseApproach));
-        case ReachRankMetric2D::TemporaryCaptureCount: return static_cast<double>(event_count(p, ReachEventKind::TemporaryCapture));
-        case ReachRankMetric2D::GatewayRegionCount: return static_cast<double>(event_count(p, ReachEventKind::GatewayRegion));
-    }
-    return 0.0;
-}
-
-double metric_normalizer(const ReachConstraints2D& constraints, ReachRankMetric2D metric) {
-    switch (metric) {
-        case ReachRankMetric2D::MissDistance: return std::max(1.0, constraints.target.position_tolerance_m);
-        case ReachRankMetric2D::ArrivalRelativeSpeed: return std::max(1.0, constraints.target.velocity_tolerance_m_s);
-        case ReachRankMetric2D::DeltaVUsed: return std::max(1.0, constraints.max_delta_v_m_s);
-        case ReachRankMetric2D::PropellantUsed: return 1.0;
-        case ReachRankMetric2D::TimeOfFlight: return std::max(1.0, constraints.max_time_s);
-        case ReachRankMetric2D::BurnCount: return 10.0;
-        case ReachRankMetric2D::FlybyCount:
-        case ReachRankMetric2D::CloseApproachCount:
-        case ReachRankMetric2D::TemporaryCaptureCount:
-        case ReachRankMetric2D::GatewayRegionCount: return 1.0;
-    }
-    return 1.0;
-}
-
-std::vector<ReachRankCriterion2D> default_rank_criteria() {
-    return {
-        {ReachRankMetric2D::MissDistance, true, 1.0},
-        {ReachRankMetric2D::ArrivalRelativeSpeed, true, 1.0},
-        {ReachRankMetric2D::DeltaVUsed, true, 1.0},
-        {ReachRankMetric2D::TimeOfFlight, true, 1.0},
-        {ReachRankMetric2D::BurnCount, true, 1.0}
-    };
-}
-
-double score_path(const ReachPath2D& p, const ReachabilitySearchConfig2D& config) {
-    const auto criteria = config.rank_criteria.empty() ? default_rank_criteria() : config.rank_criteria;
-    double s = 0.0;
-    double tier = 1.0e9;
-    for (const auto& c : criteria) {
-        double v = metric_value(p, c.metric) / metric_normalizer(config.constraints, c.metric);
-        if (!c.ascending) v = -v;
-        s += tier * c.weight * v;
-        tier /= 1000.0;
-    }
-    return s;
-}
-
-bool compare_paths_by_rank(const ReachPath2D& a, const ReachPath2D& b, const ReachabilitySearchConfig2D& config) {
-    const auto criteria = config.rank_criteria.empty() ? default_rank_criteria() : config.rank_criteria;
-    for (const auto& c : criteria) {
-        const double av = metric_value(a, c.metric);
-        const double bv = metric_value(b, c.metric);
-        const double scale = std::max(1.0, metric_normalizer(config.constraints, c.metric));
-        if (std::abs(av - bv) <= 1e-9 * scale) continue;
-        return c.ascending ? av < bv : av > bv;
-    }
-    return a.id < b.id;
-}
-
-void push_sample_if_needed(ReachPath2D& path, const State2D& s, double t_s, double record_interval_s) {
-    if (path.samples.empty() || t_s - path.samples.back().time_s >= record_interval_s) {
-        path.samples.push_back({t_s, s});
-    }
-}
-
-Vec2 random_unit(std::mt19937& rng) {
-    std::uniform_real_distribution<double> angle(0.0, 2.0 * M_PI);
-    const double a = angle(rng);
-    return {std::cos(a), std::sin(a)};
-}
-
-struct OrbitalEnergyOpportunity2D {
-    double factor = 1.0;
-    bool is_useful_window = false;
-    bool near_apse = false;
-    bool deep_well = false;
-    bool high_speed = false;
-    bool near_periapsis_like = false;
-};
-
-OrbitalEnergyOpportunity2D orbital_energy_opportunity(
-    const ReachabilityProblem2D& problem,
-    const State2D& s,
-    double t_s
-) {
-    OrbitalEnergyOpportunity2D out;
-    const int bi = strongest_reach_body_index_at_time(problem.bodies, s.r_m, t_s);
-    if (bi < 0) return out;
-
-    const ReachBody2D& body = problem.bodies[bi];
-    const Vec2 rel_r = s.r_m - body_position_at(body, t_s);
-    const Vec2 rel_v = s.v_m_s - body_velocity_at(body, t_s);
-    const double r = std::max(1.0, norm(rel_r));
-    const double speed = norm(rel_v);
-    const double escape = body.mu_m3_s2 > 0.0 ? std::sqrt(2.0 * body.mu_m3_s2 / r) : 0.0;
-    const double circular = body.mu_m3_s2 > 0.0 ? std::sqrt(body.mu_m3_s2 / r) : 0.0;
-    const double radial_speed = dot(rel_r, rel_v) / r;
-
-    // "Oberth/orbital-energy" here intentionally covers both kinds of useful
-    // along-track energy burns:
-    //   - periapsis/deep gravity-well burns, where a pro/retro Δv has large
-    //     energy leverage;
-    //   - apoapsis burns, where pro/retro changes periapsis/recircularizes or
-    //     reshapes the ellipse.
-    const double altitude = body.radius_m > 1.0 ? r - body.radius_m : r;
-    const double close_scale = body.radius_m > 1.0 ? std::max(1.0, body.radius_m) : r;
-    const double close_factor = body.radius_m > 1.0 ? std::clamp(1.0 - altitude / (2.5 * close_scale), 0.0, 1.0) : 0.0;
-    const double speed_fraction = escape > 1.0 ? std::clamp(speed / escape, 0.0, 1.5) : 0.0;
-    const bool near_apse = speed > 1.0 && std::abs(radial_speed) < 0.12 * std::max(1.0, speed);
-    const bool high_speed = escape > 1.0 && speed_fraction > 0.45;
-    const bool deep_well = close_factor > 0.20;
-
-    // Periapsis-like: near an apse while relatively fast/deep in the well.
-    const bool peri_like = near_apse && (deep_well || speed > 0.80 * circular);
-    // Apoapsis-like: near an apse even when speed is lower; useful for changing
-    // periapsis/recircularization, but less of a pure Oberth boost.
-    const bool apo_like = near_apse && !peri_like;
-
-    out.near_apse = near_apse;
-    out.deep_well = deep_well;
-    out.high_speed = high_speed;
-    out.near_periapsis_like = peri_like;
-    out.is_useful_window = peri_like || apo_like || (deep_well && high_speed);
-
-    double factor = 1.0;
-    if (deep_well) factor += 1.35 * close_factor;
-    if (high_speed) factor += 1.15 * speed_fraction;
-    if (peri_like) factor += 1.25;
-    else if (apo_like) factor += 0.55;
-    out.factor = std::clamp(factor, 1.0, 5.0);
-    return out;
-}
-
-double oberth_context_factor(
-    const ReachabilityProblem2D& problem,
-    const State2D& s,
-    double t_s
-) {
-    return orbital_energy_opportunity(problem, s, t_s).factor;
-}
-
-ReachOrbitalEnergyBurnMode2D effective_orbital_energy_mode(const ReachSprayPolicy2D& policy) {
-    // New code should use orbital_energy_burn_mode. This fallback preserves old
-    // behavior for configs built before the enum existed.
-    if (!policy.oberth_biased_burns && policy.orbital_energy_burn_mode == ReachOrbitalEnergyBurnMode2D::OrbitalEnergyBiased) {
-        return ReachOrbitalEnergyBurnMode2D::None;
-    }
-    return policy.orbital_energy_burn_mode;
-}
-
-bool allow_burn_now_by_orbital_energy_mode(
-    const ReachabilityProblem2D& problem,
-    const ReachSprayPolicy2D& policy,
-    const State2D& s,
-    double t_s
-) {
-    const auto mode = effective_orbital_energy_mode(policy);
-    if (mode == ReachOrbitalEnergyBurnMode2D::None || mode == ReachOrbitalEnergyBurnMode2D::OrbitalEnergyBiased) return true;
-    return orbital_energy_opportunity(problem, s, t_s).is_useful_window;
-}
-
-
-Vec2 raw_spray_direction(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    const State2D& s,
-    double t_s,
-    std::mt19937& rng
-) {
-    std::uniform_real_distribution<double> u(0.0, 1.0);
-    std::normal_distribution<double> narrow_turn(0.0, 0.10);
-    std::normal_distribution<double> medium_turn(0.0, 0.35);
-    std::normal_distribution<double> wide_turn(0.0, 1.10);
-
-    Vec2 reference_velocity = s.v_m_s;
-    const int bi = strongest_reach_body_index_at_time(problem.bodies, s.r_m, t_s);
-    if (bi >= 0) reference_velocity = s.v_m_s - body_velocity_at(problem.bodies[bi], t_s);
-
-    if (norm(reference_velocity) <= 1e-9) return random_unit(rng);
-    const Vec2 pro = safe_unit(reference_velocity);
-    const Vec2 retro = -1.0 * pro;
-    const Vec2 normal = perpendicular_ccw(pro);
-
-    // Default: burn along orbital energy directions only. This avoids the old
-    // radial spray and makes Hohmann-like/eccentric-orbit families show up.
-    if (config.policy.prograde_retrograde_only) {
-        const bool choose_pro = u(rng) < 0.68;
-        return rotate(choose_pro ? pro : retro, narrow_turn(rng));
     }
 
-    const auto mode = effective_orbital_energy_mode(config.policy);
-    const bool energy_biased = mode != ReachOrbitalEnergyBurnMode2D::None;
-    const double r = u(rng);
-    if (energy_biased) {
-        if (r < 0.64) return rotate(pro, medium_turn(rng));
-        if (r < 0.90) return rotate(retro, medium_turn(rng));
-        if (r < 0.97) return rotate((u(rng) < 0.5 ? normal : -1.0 * normal), medium_turn(rng));
-        return rotate(pro, wide_turn(rng));
-    }
-
-    // Fully random exploration still leans along-track, but no route family is
-    // guaranteed. The GUI label warns that disabling pro/retro-only may miss
-    // otherwise-obvious prograde/retrograde families by random chance.
-    if (r < 0.38) return rotate(pro, wide_turn(rng));
-    if (r < 0.64) return rotate(retro, wide_turn(rng));
-    if (r < 0.82) return rotate((u(rng) < 0.5 ? normal : -1.0 * normal), wide_turn(rng));
-    return random_unit(rng);
-}
-
-
-Vec2 biased_burn_direction(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    const State2D& s,
-    double t_s,
-    std::mt19937& rng
-) {
-    return raw_spray_direction(problem, config, s, t_s, rng);
-}
-
-ReachPath2D make_path_from_state(std::uint64_t id, const State2D& s, double prop_kg) {
-    ReachPath2D p;
-    p.id = id;
-    p.final_state = s;
-    p.remaining_propellant_kg = prop_kg;
-    p.samples.push_back({0.0, s});
-    return p;
-}
-
-void update_miss_metrics(const ReachabilityProblem2D& problem, ReachPath2D& path, const ReachTargetConstraint2D& target) {
-    const Vec2 desired_r = referenced_position(problem, target, path.time_s);
-    const Vec2 desired_v = referenced_velocity(problem, target, path.time_s);
-    path.miss_distance_m = norm(path.final_state.r_m - desired_r);
-    path.final_relative_speed_m_s = norm(path.final_state.v_m_s - desired_v);
-    if (path.miss_distance_m < path.closest_target_distance_m) {
-        path.closest_target_distance_m = path.miss_distance_m;
-        path.closest_target_relative_speed_m_s = path.final_relative_speed_m_s;
-    }
-    for (int i = 0; i < static_cast<int>(problem.bodies.size()); ++i) {
-        const auto& b = problem.bodies[i];
-        if (b.radius_m <= 0.0) continue;
-        const double alt = norm(path.final_state.r_m - body_position_at(b, path.time_s)) - b.radius_m;
-        if (alt < path.closest_body_altitude_m) {
-            path.closest_body_altitude_m = alt;
-            path.closest_body_index = i;
+    std::vector<std::size_t> kept_indices;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        auto& p = paths[i];
+        const bool premature = (p.time_s - p.birth_time_s) < c.pruning.premature_grace_time_s;
+        const bool recent_burn = (p.time_s - p.last_burn_time_s) < c.pruning.recent_burn_grace_time_s;
+        const bool novel = p.novelty >= c.pruning.novelty_state_fraction;
+        const bool gap = p.gap_filler;
+        const bool protected_path = p.success || pareto[i] || premature || recent_burn || novel || gap;
+        if (c.pruning.remove_energy_locked && p.energy_locked && !p.success) {
+            p.pruned = true;
+            p.classification = "energy-locked";
+            ++stats.pruned; ++pruned_total;
+            terminated.push_back(std::move(p));
+            continue;
         }
-    }
-}
-
-double propellant_for_dv(double wet_mass_kg, double isp_s, double dv_m_s) {
-    if (wet_mass_kg <= 0.0 || isp_s <= 0.0 || dv_m_s <= 0.0) return 0.0;
-    const double mf = wet_mass_kg / std::exp(dv_m_s / (isp_s * G0_M_S2));
-    return std::max(0.0, wet_mass_kg - mf);
-}
-
-double clamp_dv_to_budget(const ReachabilityProblem2D& problem, const ReachPath2D& path, const ReachabilitySearchConfig2D& config, double requested_dv_m_s) {
-    const double search_budget = std::max(0.0, config.constraints.max_delta_v_m_s * std::max(1.0, config.policy.search_delta_v_budget_multiplier));
-    const double dv_left = std::max(0.0, search_budget - path.delta_v_used_m_s);
-    double allowed = std::min(requested_dv_m_s, dv_left);
-    if (problem.isp_s > 0.0 && problem.dry_mass_kg > 0.0 && path.remaining_propellant_kg > 0.0) {
-        const double wet = problem.dry_mass_kg + path.remaining_propellant_kg;
-        const double max_prop_dv = problem.isp_s * G0_M_S2 * std::log(wet / problem.dry_mass_kg);
-        allowed = std::min(allowed, std::max(0.0, max_prop_dv));
-    }
-    return std::max(0.0, allowed);
-}
-
-void consume_delta_v(ReachPath2D& path, const ReachabilityProblem2D& problem, double achieved_dv_m_s) {
-    if (achieved_dv_m_s <= 0.0) return;
-    const double wet = std::max(1.0, problem.dry_mass_kg + path.remaining_propellant_kg);
-    const double used = std::min(path.remaining_propellant_kg, propellant_for_dv(wet, problem.isp_s, achieved_dv_m_s));
-    path.remaining_propellant_kg = std::max(0.0, path.remaining_propellant_kg - used);
-    path.propellant_used_kg += used;
-    path.delta_v_used_m_s += achieved_dv_m_s;
-}
-
-bool violates_altitude(const ReachabilityProblem2D& problem, const State2D& s, double t_s, double min_altitude_m, int& body_index, double& altitude_m) {
-    for (int i = 0; i < static_cast<int>(problem.bodies.size()); ++i) {
-        const auto& b = problem.bodies[i];
-        if (b.radius_m <= 0.0) continue;
-        altitude_m = norm(s.r_m - body_position_at(b, t_s)) - b.radius_m;
-        if (altitude_m < min_altitude_m) {
-            body_index = i;
-            return true;
-        }
-    }
-    return false;
-}
-
-void detect_events(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    ReachPath2D& path,
-    const State2D& prev,
-    const State2D& cur,
-    double t_s
-) {
-    for (int i = 0; i < static_cast<int>(problem.bodies.size()); ++i) {
-        const auto& b = problem.bodies[i];
-        const Vec2 bp = body_position_at(b, t_s);
-        const double d = norm(cur.r_m - bp);
-        if (b.radius_m > 0.0 && d < b.radius_m + config.constraints.min_altitude_m) {
-            if (!has_event(path, ReachEventKind::Impact, i)) {
-                path.events.push_back({ReachEventKind::Impact, b.name, t_s, cur, i, d - b.radius_m});
-            }
-            path.impact_body_index = i;
-            path.impact_altitude_m = d - b.radius_m;
+        if (protected_path) {
+            kept_indices.push_back(i);
+            continue;
         }
 
-        const double close_radius = std::max(5.0 * b.radius_m, 0.02 * AU_M);
-        if (b.radius_m > 0.0 && d < close_radius && !has_event(path, ReachEventKind::CloseApproach, i)) {
-            const double prev_d = norm(prev.r_m - body_position_at(b, std::max(0.0, t_s - config.dt_s)));
-            if (d < prev_d) path.events.push_back({ReachEventKind::CloseApproach, b.name, t_s, cur, i, d});
-        }
-    }
-
-    if (config.constraints.required_flyby.enabled) {
-        const int bi = config.constraints.required_flyby.body_index;
-        if (bi >= 0 && bi < static_cast<int>(problem.bodies.size())) {
-            const auto& b = problem.bodies[bi];
-            const double d = norm(cur.r_m - body_position_at(b, t_s));
-            const double alt = d - b.radius_m;
-            if (d < config.constraints.required_flyby.max_radius_m && alt > config.constraints.required_flyby.min_altitude_m) {
-                if (!has_event(path, ReachEventKind::Flyby, bi)) {
-                    path.events.push_back({ReachEventKind::Flyby, b.name, t_s, cur, bi, alt});
-                }
+        bool duplicate = false;
+        if (c.pruning.remove_duplicates) for (std::size_t k : kept_indices) {
+            if (normalized_state_distance(p, paths[k], region) <= c.pruning.duplicate_state_fraction) {
+                duplicate = true;
+                break;
             }
         }
-    }
-
-    for (const auto& wp : config.constraints.waypoints) {
-        if (hits_waypoint(cur, wp)) {
-            bool already = false;
-            for (const auto& e : path.events) if (e.kind == ReachEventKind::WaypointHit && e.label == wp.name) already = true;
-            if (!already) path.events.push_back({ReachEventKind::WaypointHit, wp.name, t_s, cur, -1, norm(cur.r_m - wp.position_m)});
+        if (duplicate) {
+            p.pruned = true;
+            p.classification = "dense-redundant";
+            ++stats.pruned; ++pruned_total;
+            terminated.push_back(std::move(p));
+        } else {
+            kept_indices.push_back(i);
         }
     }
+    for (std::size_t i : kept_indices) output.push_back(std::move(paths[i]));
+}
 
-    if (target_hit(problem, cur, config.constraints.target, t_s)) {
-        if (!has_event(path, ReachEventKind::TargetHit)) {
-            path.events.push_back({ReachEventKind::TargetHit, "target", t_s, cur, -1, norm(cur.r_m - referenced_position(problem, config.constraints.target, t_s))});
+void ensure_final_sample(ReachPath2D& p) {
+    if (p.samples.empty() || std::abs(p.samples.back().time_s - p.time_s) > EPS ||
+        norm(p.samples.back().state.r_m - p.final_state.r_m) > 1e-6 ||
+        norm(p.samples.back().state.v_m_s - p.final_state.v_m_s) > 1e-9) {
+        p.samples.push_back({p.time_s, p.final_state, p.remaining_delta_v_m_s, p.thrusted_last_step});
+    }
+}
+
+void cluster_paths(std::vector<ReachPath2D>& paths, std::vector<ReachCluster2D>& clusters) {
+    clusters.clear();
+    if (paths.empty()) return;
+    const double pos_scale = 5.0e6;
+    const double vel_scale = 500.0;
+    const double time_scale = 21600.0;
+    std::vector<int> labels(paths.size(), -1);
+    int next = 0;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (labels[i] >= 0) continue;
+        labels[i] = next;
+        for (std::size_t j = i + 1; j < paths.size(); ++j) {
+            const double d = norm(paths[i].final_state.r_m - paths[j].final_state.r_m) / pos_scale +
+                             norm(paths[i].final_state.v_m_s - paths[j].final_state.v_m_s) / vel_scale +
+                             std::abs(paths[i].time_s - paths[j].time_s) / time_scale;
+            if (d < 3.0) labels[j] = next;
         }
+        ++next;
     }
-
-    if (config.policy.cr3bp_gateway_bias && problem.bodies.size() >= 2) {
-        const Vec2 a = body_position_at(problem.bodies[0], t_s);
-        const Vec2 b = body_position_at(problem.bodies[1], t_s);
-        const Vec2 l1ish = a + 0.85 * (b - a);
-        if (norm(cur.r_m - l1ish) < 0.08 * norm(b - a) && !has_event(path, ReachEventKind::GatewayRegion)) {
-            path.events.push_back({ReachEventKind::GatewayRegion, "L1/L2 gateway region", t_s, cur, 1, norm(cur.r_m - l1ish)});
-        }
+    clusters.resize(next);
+    for (int i = 0; i < next; ++i) {
+        clusters[i].id = i;
+        clusters[i].label = "family " + std::to_string(i);
+        clusters[i].min_miss_distance_m = 1e300;
+        clusters[i].min_relative_speed_m_s = 1e300;
+        clusters[i].min_delta_v_m_s = 1e300;
+        clusters[i].min_time_s = 1e300;
     }
-
-    if (config.constraints.require_temporary_capture || config.policy.weak_capture_bias) {
-        int bi = config.constraints.temporary_capture_body_index;
-        if (bi < 0 && problem.bodies.size() > 1) bi = 1;
-        if (bi >= 0 && bi < static_cast<int>(problem.bodies.size())) {
-            const auto& cap_body = problem.bodies[bi];
-            const Vec2 rel_r = cur.r_m - body_position_at(cap_body, t_s);
-            const Vec2 rel_v = cur.v_m_s - body_velocity_at(cap_body, t_s);
-            const double e = 0.5 * norm2(rel_v) - cap_body.mu_m3_s2 / std::max(1.0, norm(rel_r));
-            const double d = norm(rel_r);
-            if (e < 0.0 && d < std::max(15.0 * problem.bodies[bi].radius_m, 0.12 * AU_M) && !has_event(path, ReachEventKind::TemporaryCapture, bi)) {
-                path.events.push_back({ReachEventKind::TemporaryCapture, problem.bodies[bi].name, t_s, cur, bi, e});
-            }
-        }
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        paths[i].cluster_id = labels[i];
+        paths[i].family_id = labels[i];
+        auto& c = clusters[labels[i]];
+        c.path_ids.push_back(paths[i].id);
+        c.min_miss_distance_m = std::min(c.min_miss_distance_m, paths[i].miss_distance_m);
+        c.min_relative_speed_m_s = std::min(c.min_relative_speed_m_s, paths[i].final_relative_speed_m_s);
+        c.min_delta_v_m_s = std::min(c.min_delta_v_m_s, paths[i].delta_v_used_m_s);
+        c.min_time_s = std::min(c.min_time_s, paths[i].time_s);
     }
 }
 
-bool should_keep_success(const ReachabilityProblem2D& problem, const ReachPath2D& path, const ReachabilitySearchConfig2D& config) {
-    if (!target_hit(problem, path.final_state, config.constraints.target, path.time_s)) return false;
-    if (!mandatory_waypoints_satisfied(path, config.constraints)) return false;
-    if (config.constraints.required_flyby.enabled && !has_event(path, ReachEventKind::Flyby, config.constraints.required_flyby.body_index)) return false;
-    if (config.constraints.require_temporary_capture && !has_event(path, ReachEventKind::TemporaryCapture, config.constraints.temporary_capture_body_index)) return false;
-    if (path.remaining_propellant_kg < config.constraints.propellant_reserve_kg) return false;
-    if (path.delta_v_used_m_s > config.constraints.max_delta_v_m_s + 1e-6) return false;
-    if (has_event(path, ReachEventKind::Impact)) return false;
-
-    // Raw spray mode has no hidden named-route filters. Target, waypoint, flyby,
-    // capture, fuel, and time constraints are still honored when explicitly set.
-    return true;
-}
-
-bool should_rank_post_target_success(const ReachPath2D& path, const ReachabilitySearchConfig2D& config) {
-    if (path.target_hit_time_s < 0.0) return false;
-    if (path.time_s - path.target_hit_time_s < std::max(0.0, config.constraints.post_target_analysis_time_s)) return false;
-    if (!mandatory_waypoints_satisfied(path, config.constraints)) return false;
-    if (config.constraints.required_flyby.enabled && !has_event(path, ReachEventKind::Flyby, config.constraints.required_flyby.body_index)) return false;
-    if (config.constraints.require_temporary_capture && !has_event(path, ReachEventKind::TemporaryCapture, config.constraints.temporary_capture_body_index)) return false;
-    if (path.remaining_propellant_kg < config.constraints.propellant_reserve_kg) return false;
-    if (path.delta_v_used_m_s > config.constraints.max_delta_v_m_s + 1e-6) return false;
-    if (has_event(path, ReachEventKind::Impact)) return false;
-    return true;
-}
-
-void add_limited_state(std::vector<State2D>& out, const State2D& s, std::size_t limit) {
-    if (out.size() < limit) out.push_back(s);
-}
-
-void add_limited_point(
-    std::vector<LiveTracerPoint2D>& out,
-    const ReachPath2D& path,
-    const State2D& s,
-    std::size_t limit,
-    bool continuous_thrusting = false,
-    bool impulse_fired = false
-) {
-    if (out.size() >= limit) return;
-    out.push_back({path.id, s, path.time_s, path.delta_v_used_m_s, path.remaining_propellant_kg, continuous_thrusting, impulse_fired});
-}
-
-void add_limited_path_preview(std::vector<ReachPath2D>& out, const ReachPath2D& path, std::size_t limit) {
-    if (out.size() >= limit) return;
-    ReachPath2D preview = path;
-    // Keep previews lightweight enough for GUI callbacks.
-    if (preview.samples.size() > 240) {
-        std::vector<ReachSample2D> slim;
-        slim.reserve(241);
-        const std::size_t stride = std::max<std::size_t>(1, preview.samples.size() / 240);
-        for (std::size_t i = 0; i < preview.samples.size(); i += stride) slim.push_back(preview.samples[i]);
-        if (slim.empty() || slim.back().time_s != preview.samples.back().time_s) slim.push_back(preview.samples.back());
-        preview.samples = std::move(slim);
-    }
-    out.push_back(std::move(preview));
-}
-
-std::vector<PhaseGridDisplayPoint2D> make_phase_grid_display_points(
-    const std::unordered_map<PhaseGridCellKey2D, PhaseGridCellStats2D, PhaseGridCellHasher2D>& cells,
-    const ReachGridConfig2D& grid,
-    std::size_t limit
-) {
-    std::vector<PhaseGridDisplayPoint2D> out;
-    out.reserve(std::min<std::size_t>(limit, cells.size()));
-    std::size_t stride = 1;
-    if (limit > 0 && cells.size() > limit) stride = std::max<std::size_t>(1, cells.size() / limit);
-    std::size_t i = 0;
-    for (const auto& kv : cells) {
-        if (limit == 0 || out.size() >= limit) break;
-        if ((i++ % stride) != 0) continue;
-        const auto& k = kv.first;
-        const auto& c = kv.second;
-        PhaseGridDisplayPoint2D pt;
-        pt.state_center.r_m = {(static_cast<double>(k.ix) + 0.5) * grid.cell_x_m, (static_cast<double>(k.iy) + 0.5) * grid.cell_y_m};
-        pt.state_center.v_m_s = {(static_cast<double>(k.ivx) + 0.5) * grid.cell_vx_m_s, (static_cast<double>(k.ivy) + 0.5) * grid.cell_vy_m_s};
-        pt.time_s = (static_cast<double>(k.it) + 0.5) * grid.cell_time_s;
-        pt.remaining_delta_v_m_s = (static_cast<double>(k.ifuel) + 0.5) * grid.cell_fuel_m_s;
-        pt.count = c.count;
-        pt.pruned_count = c.pruned_count;
-        pt.offspring_spawned = c.offspring_spawned;
-        pt.best_score = c.best_score;
-        out.push_back(pt);
-    }
-    return out;
-}
-
-State2D make_initial_tracer_state(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    std::size_t tracer_index,
-    std::mt19937& rng,
-    std::uniform_real_distribution<double>& anomaly_dist,
-    std::normal_distribution<double>& pos_noise,
-    std::normal_distribution<double>& vel_noise
-) {
-    (void)anomaly_dist;
-    (void)pos_noise;
-    (void)vel_noise;
-
-    State2D s = problem.initial_state;
-    const int central = problem.central_body_hint_index >= 0
-        ? problem.central_body_hint_index
-        : strongest_reach_body_index_at_time(problem.bodies, problem.initial_state.r_m, 0.0);
-
-    Vec2 origin_r{0.0, 0.0};
-    Vec2 origin_v{0.0, 0.0};
-    if (central >= 0 && central < static_cast<int>(problem.bodies.size())) {
-        origin_r = body_position_at(problem.bodies[static_cast<std::size_t>(central)], 0.0);
-        origin_v = body_velocity_at(problem.bodies[static_cast<std::size_t>(central)], 0.0);
-    }
-
-    Vec2 rel_r0 = problem.initial_state.r_m - origin_r;
-    Vec2 rel_v0 = problem.initial_state.v_m_s - origin_v;
-    if (norm(rel_r0) <= 1.0) rel_r0 = {1.0, 0.0};
-    Vec2 radial = safe_unit(rel_r0);
-    Vec2 tangent = norm(rel_v0) > 1e-9 ? safe_unit(rel_v0) : perpendicular_ccw(radial);
-    if (dot(tangent, perpendicular_ccw(radial)) < 0.0) tangent = -1.0 * tangent;
-
-    if (config.policy.initial_set_mode == ReachInitialSetMode2D::OrbitEverywhere
-        || config.policy.initial_set_mode == ReachInitialSetMode2D::OrbitEverywhereWithVelocitySpread
-        || config.policy.sample_along_source_orbit) {
-        constexpr double GOLDEN = 2.39996322972865332;
-        const double theta = GOLDEN * static_cast<double>(tracer_index);
-        rel_r0 = rotate(rel_r0, theta);
-        rel_v0 = rotate(rel_v0, theta);
-        radial = safe_unit(rel_r0);
-        tangent = norm(rel_v0) > 1e-9 ? safe_unit(rel_v0) : perpendicular_ccw(radial);
-        if (dot(tangent, perpendicular_ccw(radial)) < 0.0) tangent = -1.0 * tangent;
-        s.r_m = origin_r + rel_r0;
-        s.v_m_s = origin_v + rel_v0;
-    }
-
-    constexpr double GOLDEN = 2.39996322972865332;
-    const double a = GOLDEN * static_cast<double>(tracer_index);
-    const double radius_frac = std::sqrt((static_cast<double>((tracer_index % 97) + 1)) / 97.0);
-    const Vec2 disk{std::cos(a) * radius_frac, std::sin(a) * radius_frac};
-    const double pos_scale = std::max(0.0, config.policy.initial_position_noise_m);
-    const double vel_scale = std::max(0.0, config.policy.initial_velocity_noise_m_s);
-
-    std::normal_distribution<double> radial_pos(0.0, pos_scale * 0.25);
-    std::normal_distribution<double> tangential_pos(0.0, pos_scale * 0.25);
-    s.r_m += pos_scale * (disk.x * radial + 0.25 * disk.y * tangent)
-           + radial_pos(rng) * radial + tangential_pos(rng) * tangent;
-
-    const bool velocity_spread = config.policy.apply_initial_velocity_perturbations
-        || config.policy.initial_set_mode == ReachInitialSetMode2D::OrbitEverywhereWithVelocitySpread;
-    if (velocity_spread && vel_scale > 0.0) {
-        std::normal_distribution<double> radial_vel(0.0, vel_scale * 0.25);
-        std::normal_distribution<double> tangential_vel(0.0, vel_scale * 0.25);
-        s.v_m_s += vel_scale * (0.35 * disk.x * tangent + disk.y * radial)
-               + tangential_vel(rng) * tangent + radial_vel(rng) * radial;
-    }
-    return s;
-}
-
-struct RuntimeTracer2D {
-    ReachPath2D path;
-    Vec2 thrust_dir{1.0, 0.0};
-    double hold_remaining_s = 0.0;
-    bool thrusting = false;
-
-    // High-impulse finite-burn arc state. This replaces instantaneous kicks:
-    // a tracer starts a random high-thrust burn, thrusts for a random duration,
-    // and consumes delta-v over time.
-    Vec2 high_impulse_dir{1.0, 0.0};
-    double high_impulse_remaining_s = 0.0;
-    double high_impulse_accel_m_s2 = 0.0;
-
-    // Target hit continuation state. A route is ranked only after it survives a
-    // short post-arrival window, so obvious crash paths do not masquerade as
-    // successful lunar-arrival paths.
-    bool target_reached = false;
-    bool success_ranked = false;
-    double target_reached_time_s = -1.0;
-
-    std::vector<ReachRouteSeedManeuver2D> seed_maneuvers;
-    std::size_t next_seed_maneuver = 0;
-};
-
-struct BoundaryFrontierKey2D {
-    int angle_bin = 0;
-    int velocity_angle_bin = 0;
-    bool operator==(const BoundaryFrontierKey2D& o) const {
-        return angle_bin == o.angle_bin && velocity_angle_bin == o.velocity_angle_bin;
-    }
-};
-
-struct BoundaryFrontierHasher2D {
-    std::size_t operator()(const BoundaryFrontierKey2D& k) const {
-        std::size_t h = 1469598103934665603ull;
-        auto mix = [&](int v) {
-            std::uint64_t x = static_cast<std::uint64_t>(v) + 0x9e3779b97f4a7c15ull;
-            h ^= x; h *= 1099511628211ull;
-        };
-        mix(k.angle_bin); mix(k.velocity_angle_bin);
-        return h;
-    }
-};
-
-struct BoundaryFrontierStats2D {
-    double best_progress_m = -std::numeric_limits<double>::infinity();
-    std::uint64_t best_path_id = 0;
-    int kept_count = 0;
-    int pruned_count = 0;
-};
-
-bool mode_has_impulses(ReachControlMode2D mode) {
-    return mode == ReachControlMode2D::ImpulsiveSpray || mode == ReachControlMode2D::MixedImpulseAndContinuous;
-}
-
-bool mode_has_continuous(ReachControlMode2D mode) {
-    return mode == ReachControlMode2D::ContinuousThrust || mode == ReachControlMode2D::MixedImpulseAndContinuous;
-}
-
-double remaining_delta_v_for_path(const ReachabilitySearchConfig2D& config, const ReachPath2D& path) {
-    return std::max(0.0, config.constraints.max_delta_v_m_s - path.delta_v_used_m_s);
-}
-
-ReachPruningMode2D effective_pruning_mode(const ReachabilitySearchConfig2D& config) {
-    if (config.grid.pruning_mode != ReachPruningMode2D::PriorityAwareAuto) return config.grid.pruning_mode;
-    const auto criteria = config.rank_criteria.empty() ? default_rank_criteria() : config.rank_criteria;
-    if (!criteria.empty() && criteria.front().metric == ReachRankMetric2D::TimeOfFlight && criteria.front().ascending) {
-        if (mode_has_continuous(config.policy.control_mode)) return ReachPruningMode2D::ContinuousBoundary;
-        return ReachPruningMode2D::ResourceDominance;
-    }
-    if (!criteria.empty() && (criteria.front().metric == ReachRankMetric2D::DeltaVUsed || criteria.front().metric == ReachRankMetric2D::PropellantUsed)) {
-        return ReachPruningMode2D::ResourceDominance;
-    }
-    return ReachPruningMode2D::RawDensity;
-}
-
-double effective_max_impulse_m_s(const ReachSprayPolicy2D& policy) {
-    double m = std::max(0.0, policy.max_impulse_m_s);
-    for (const auto& e : policy.engine_profiles) {
-        if (e.enabled) m = std::max(m, e.max_impulse_packet_m_s);
-    }
-    return m;
-}
-
-double effective_continuous_accel_m_s2(const ReachSprayPolicy2D& policy) {
-    double a = std::max(0.0, policy.continuous_thrust_accel_m_s2);
-    for (const auto& e : policy.engine_profiles) {
-        if (e.enabled) a += std::max(0.0, e.continuous_accel_m_s2) * std::clamp(e.duty_cycle, 0.0, 1.0);
-    }
-    return a;
-}
-
-double sample_thrust_hold_s(const ReachSprayPolicy2D& policy, std::mt19937& rng) {
-    std::uniform_real_distribution<double> u(0.0, 1.0);
-    switch (policy.thrust_arc_mode) {
-        case ReachThrustArcMode2D::RandomFiniteArcs:
-            return std::max(1.0, policy.thrust_direction_hold_s * (0.35 + 1.4 * u(rng)));
-        case ReachThrustArcMode2D::LongFiniteArcs: {
-            const double lo = std::max(1.0, policy.long_arc_min_s);
-            const double hi = std::max(lo, policy.long_arc_max_s);
-            return lo + (hi - lo) * u(rng);
-        }
-        case ReachThrustArcMode2D::FullContinuous:
-            return std::max(1.0, policy.full_continuous_retarget_s);
-        case ReachThrustArcMode2D::PulseTrain:
-            return std::max(1.0, policy.thrust_direction_hold_s * (0.05 + 0.20 * u(rng)));
-    }
-    return std::max(1.0, policy.thrust_direction_hold_s);
-}
-
-bool choose_thrusting(const ReachSprayPolicy2D& policy, double thrust_prob, std::mt19937& rng) {
-    std::uniform_real_distribution<double> u(0.0, 1.0);
-    switch (policy.thrust_arc_mode) {
-        case ReachThrustArcMode2D::FullContinuous:
-            return true;
-        case ReachThrustArcMode2D::LongFiniteArcs:
-            return u(rng) < std::min(0.995, std::max(thrust_prob, 0.88));
-        case ReachThrustArcMode2D::PulseTrain:
-            return u(rng) < std::min(0.95, thrust_prob) && u(rng) > std::min(0.85, policy.thrust_coast_probability + 0.25);
-        case ReachThrustArcMode2D::RandomFiniteArcs:
-            return (u(rng) < thrust_prob) && (u(rng) > policy.thrust_coast_probability);
-    }
-    return false;
-}
-
-ReachPhaseGridFrame2D active_phase_frame(const ReachGridConfig2D& grid, double t_s) {
-    for (const auto& leg : grid.leg_phase_frames) {
-        if (t_s >= leg.start_time_s && t_s < leg.end_time_s) return leg.frame;
-    }
-    return grid.phase_frame;
-}
-
-State2D transform_for_phase_grid(
-    const ReachabilityProblem2D& problem,
-    const State2D& state,
-    double t_s,
-    const ReachPhaseGridFrame2D& frame
-) {
-    if (frame.mode == ReachPhaseGridFrameMode2D::Inertial) return state;
-
-    if (frame.primary_body_index < 0 || frame.primary_body_index >= static_cast<int>(problem.bodies.size())) return state;
-    const auto& primary = problem.bodies[frame.primary_body_index];
-    State2D out = state;
-    const Vec2 pr = body_position_at(primary, t_s);
-    const Vec2 pv = body_velocity_at(primary, t_s);
-    out.r_m = state.r_m - pr;
-    out.v_m_s = state.v_m_s - pv;
-
-    if (frame.mode == ReachPhaseGridFrameMode2D::BodyPairRotating
-        && frame.secondary_body_index >= 0
-        && frame.secondary_body_index < static_cast<int>(problem.bodies.size())
-        && frame.secondary_body_index != frame.primary_body_index) {
-        const auto& secondary = problem.bodies[frame.secondary_body_index];
-        const Vec2 br = body_position_at(secondary, t_s) - pr;
-        const Vec2 bv = body_velocity_at(secondary, t_s) - pv;
-        const double br2 = std::max(1.0, norm2(br));
-        const double omega = cross_z(br, bv) / br2;
-        const Vec2 ex = safe_unit(br);
-        const Vec2 ey = perpendicular_ccw(ex);
-        const Vec2 rel_v_rot = out.v_m_s - omega * perpendicular_ccw(out.r_m);
-        out.r_m = {dot(out.r_m, ex), dot(out.r_m, ey)};
-        out.v_m_s = {dot(rel_v_rot, ex), dot(rel_v_rot, ey)};
-    }
-    return out;
-}
-
-PhaseGridCellKey2D make_phase_grid_key_in_config_frame(
-    const ReachabilityProblem2D& problem,
-    const State2D& state,
-    double time_s,
-    double remaining_delta_v_m_s,
-    const ReachGridConfig2D& grid
-) {
-    const State2D framed = transform_for_phase_grid(problem, state, time_s, active_phase_frame(grid, time_s));
-    return make_phase_grid_key(framed, time_s, remaining_delta_v_m_s, grid);
-}
-
-double pruning_score_for_mode(const ReachPath2D& path, const ReachabilitySearchConfig2D& config, ReachPruningMode2D mode) {
-    switch (mode) {
-        case ReachPruningMode2D::RawDensity:
-            // Raw density mode intentionally has no target bias. The cell
-            // occupancy limit itself is the pruning rule.
-            return 0.0;
-        case ReachPruningMode2D::ResourceDominance: {
-            const double rem = remaining_delta_v_for_path(config, path) / std::max(1.0, config.constraints.max_delta_v_m_s);
-            const double t = path.time_s / std::max(1.0, config.constraints.max_time_s);
-            const double burns = static_cast<double>(path.maneuvers.size()) / 10.0;
-            // Lower is better: keep more remaining Δv, then lower time, then fewer burns.
-            return -1000.0 * rem + t + 1.0e-3 * burns;
-        }
-        case ReachPruningMode2D::ContinuousBoundary:
-            // The true keep/prune decision for boundary mode is handled by
-            // the boundary frontier map. This score is only for display stats.
-            return -norm(path.final_state.r_m);
-        case ReachPruningMode2D::PriorityAwareAuto:
-            return pruning_score_for_mode(path, config, effective_pruning_mode(config));
-        case ReachPruningMode2D::MissionScore:
-            return score_path(path, config);
-    }
-    return 0.0;
-}
-
-int wrapped_bin(double angle_rad, int bins) {
-    bins = std::max(1, bins);
-    double a = std::fmod(angle_rad + M_PI, 2.0 * M_PI);
-    if (a < 0.0) a += 2.0 * M_PI;
-    int b = static_cast<int>(std::floor(a / (2.0 * M_PI) * bins));
-    if (b >= bins) b = bins - 1;
-    return b;
-}
-
-BoundaryFrontierKey2D make_boundary_key(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    const State2D& s
-) {
-    const Vec2 rel = s.r_m - problem.initial_state.r_m;
-    const Vec2 vrel = s.v_m_s - problem.initial_state.v_m_s;
-    return {
-        wrapped_bin(std::atan2(rel.y, rel.x), config.grid.boundary.angular_bins),
-        wrapped_bin(std::atan2(vrel.y, vrel.x), config.grid.boundary.velocity_angle_bins)
-    };
-}
-
-double boundary_progress_m(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    const State2D& s,
-    double t_s
-) {
-    const Vec2 rel = s.r_m - problem.initial_state.r_m;
-    if (config.grid.boundary.use_target_axis_projection) {
-        const Vec2 target = referenced_position(problem, config.constraints.target, t_s);
-        const Vec2 axis = safe_unit(target - problem.initial_state.r_m);
-        return dot(rel, axis);
-    }
-    return norm(rel);
+bool near_miss_order(const ReachPath2D& a, const ReachPath2D& b) {
+    if (a.miss_distance_m != b.miss_distance_m) return a.miss_distance_m < b.miss_distance_m;
+    if (a.final_relative_speed_m_s != b.final_relative_speed_m_s) return a.final_relative_speed_m_s < b.final_relative_speed_m_s;
+    if (a.delta_v_used_m_s != b.delta_v_used_m_s) return a.delta_v_used_m_s < b.delta_v_used_m_s;
+    return a.time_s < b.time_s;
 }
 
 } // namespace
 
 std::size_t PhaseGridCellHasher2D::operator()(const PhaseGridCellKey2D& k) const {
-    std::size_t h = 1469598103934665603ull;
-    auto mix = [&](long long v) {
-        std::uint64_t x = static_cast<std::uint64_t>(v) + 0x9e3779b97f4a7c15ull;
-        h ^= x;
-        h *= 1099511628211ull;
-    };
+    std::size_t h = 0;
+    auto mix = [&](long long v) { h ^= std::hash<long long>{}(v) + 0x9e3779b9 + (h << 6) + (h >> 2); };
     mix(k.ix); mix(k.iy); mix(k.ivx); mix(k.ivy); mix(k.it); mix(k.ifuel);
     return h;
 }
 
-ReachabilityProblem2D make_reachability_problem_from_universe(const Universe& universe, int spacecraft_index) {
+ReachabilityProblem2D make_reachability_problem_from_universe(const Universe& universe, int source_index) {
     ReachabilityProblem2D p;
-    if (spacecraft_index < 0 || spacecraft_index >= static_cast<int>(universe.objects().size())) {
-        throw std::runtime_error("Invalid spacecraft index for reachability problem");
-    }
-
-    std::vector<int> universe_to_reach(universe.objects().size(), -1);
-    for (int i = 0; i < static_cast<int>(universe.objects().size()); ++i) {
-        const auto& obj = *universe.objects()[i];
-        if (obj.gravitationalParameter() <= 0.0 && !obj.isGravityEnabled()) continue;
+    p.epoch_s = universe.timeS();
+    if (source_index < 0 || source_index >= static_cast<int>(universe.objects().size())) return p;
+    for (const auto& o : universe.objects()) {
         ReachBody2D b;
-        b.name = obj.name();
-        b.mu_m3_s2 = obj.gravitationalParameter();
-        b.radius_m = obj.radiusM();
-        b.state = {obj.position(), obj.velocity(), obj.massKg()};
-        b.fixed = !obj.isDynamic();
-        b.gravity_enabled = obj.isGravityEnabled();
-        universe_to_reach[static_cast<std::size_t>(i)] = static_cast<int>(p.bodies.size());
+        b.name = o->name();
+        b.mu_m3_s2 = o->gravitationalParameter();
+        b.radius_m = o->radiusM();
+        b.state = {o->position(), o->velocity(), o->massKg()};
+        b.fixed = !o->isDynamic();
+        b.gravity_enabled = o->isGravityEnabled() && o->gravitationalParameter() > 0.0;
+        b.affected_by_gravity = o->isAffectedByGravity();
+        // Reachability tracers are ghosts to one another and to template craft.
+        // Only physical gravity bodies participate in impact termination.
+        b.collision_enabled = o->isCollisionEnabled() && b.gravity_enabled;
         p.bodies.push_back(b);
     }
-
-    const SpaceObject& sc = *universe.objects()[spacecraft_index];
-    p.initial_state = {sc.position(), sc.velocity(), sc.massKg()};
-    p.spacecraft_source_index = spacecraft_index;
-    const int universe_central = universe.strongestGravitySourceIndexFor(spacecraft_index);
-    if (universe_central >= 0 && universe_central < static_cast<int>(universe_to_reach.size())) {
-        p.central_body_hint_index = universe_to_reach[static_cast<std::size_t>(universe_central)];
-    }
-
-    // Generic spacecraft assumption for tracer clones. The search budget comes
-    // from config.constraints.max_delta_v_m_s; these mass/Isp values are used to
-    // convert that budget into propellant accounting.
-    p.dry_mass_kg = std::max(1.0, 0.70 * sc.massKg());
-    p.propellant_mass_kg = std::max(1.0, 0.30 * sc.massKg());
-    p.isp_s = 348.0; // upper-stage-like chemical Isp, configurable later
-    p.max_thrust_N = std::max(0.0, sc.massKg() * std::max(0.0, sc.continuousBurnAccelerationMps2()));
+    const auto& o = *universe.objects()[source_index];
+    p.initial_state = {o.position(), o.velocity(), o.massKg()};
+    p.spacecraft_source_index = source_index;
+    p.central_body_hint_index = universe.strongestGravitySourceIndexFor(source_index);
+    p.dry_mass_kg = 0.7 * o.massKg();
+    p.propellant_mass_kg = 0.3 * o.massKg();
     return p;
 }
 
-void precompute_reach_body_ephemerides(ReachabilityProblem2D& problem, double max_time_s, double dt_s) {
-    precompute_body_ephemerides(problem, max_time_s, dt_s);
-}
-
-Vec2 reach_body_position_at(const ReachBody2D& body, double t_s) {
-    return body_position_at(body, t_s);
-}
-
-Vec2 reach_body_velocity_at(const ReachBody2D& body, double t_s) {
-    return body_velocity_at(body, t_s);
-}
-
-PhaseGridCellKey2D make_phase_grid_key(const State2D& state, double time_s, double remaining_delta_v_m_s, const ReachGridConfig2D& grid) {
-    auto bin = [](double v, double w) -> long long {
-        if (w <= 0.0) return 0;
-        return static_cast<long long>(std::floor(v / w));
-    };
-    return {
-        bin(state.r_m.x, grid.cell_x_m),
-        bin(state.r_m.y, grid.cell_y_m),
-        bin(state.v_m_s.x, grid.cell_vx_m_s),
-        bin(state.v_m_s.y, grid.cell_vy_m_s),
-        grid.include_time_in_density_key ? bin(time_s, grid.cell_time_s) : 0,
-        grid.include_remaining_dv_in_density_key ? bin(remaining_delta_v_m_s, grid.cell_fuel_m_s) : 0
-    };
-}
-
-
-TrajectoryActionKind2D infer_action_kind(const ReachManeuver2D& m) {
-    if (m.reason.find("continuous") != std::string::npos || m.reason.find("finite") != std::string::npos) {
-        return TrajectoryActionKind2D::FiniteBurn;
+ReachabilityProblem2D propagate_problem_to_epoch(const ReachabilityProblem2D& problem,
+                                                  double epoch,
+                                                  double dt,
+                                                  PropagationMethod method) {
+    ReachabilityProblem2D p = problem;
+    const double delta = epoch - p.epoch_s;
+    if (std::abs(delta) <= EPS) { p.epoch_s = epoch; return p; }
+    const double sign = delta >= 0.0 ? 1.0 : -1.0;
+    double remaining = std::abs(delta);
+    while (remaining > EPS) {
+        const double h = sign * std::min(std::max(std::abs(dt), 0.01), remaining);
+        const auto bodies0 = p.bodies;
+        auto bodies1 = p.bodies;
+        step_bodies(bodies1, h, method);
+        p.initial_state = step_state_moving(bodies0, bodies1, p.initial_state, h, {0.0,0.0}, method);
+        p.bodies = std::move(bodies1);
+        remaining -= std::abs(h);
     }
-    if (m.reason.find("capture") != std::string::npos) return TrajectoryActionKind2D::Capture;
-    if (m.reason.find("correction") != std::string::npos || m.reason.find("replay") != std::string::npos) {
-        return TrajectoryActionKind2D::Correction;
-    }
-    return TrajectoryActionKind2D::ImpulsiveBurn;
+    p.epoch_s = epoch;
+    return p;
 }
 
-bool dominates_solution(const TrajectorySolution2D& a, const TrajectorySolution2D& b) {
-    const bool no_worse = a.delta_v_used_m_s <= b.delta_v_used_m_s + 1e-9
-        && a.time_of_flight_s <= b.time_of_flight_s + 1e-9
-        && a.arrival_position_error_m <= b.arrival_position_error_m + 1e-6
-        && a.arrival_relative_speed_m_s <= b.arrival_relative_speed_m_s + 1e-6;
-    const bool strictly_better = a.delta_v_used_m_s < b.delta_v_used_m_s - 1e-9
-        || a.time_of_flight_s < b.time_of_flight_s - 1e-9
-        || a.arrival_position_error_m < b.arrival_position_error_m - 1e-6
-        || a.arrival_relative_speed_m_s < b.arrival_relative_speed_m_s - 1e-6;
-    return no_worse && strictly_better;
-}
+ReachabilitySearchResult2D run_reachability_search(const ReachabilityProblem2D& raw,
+                                                    const ReachabilitySearchConfig2D& c,
+                                                    ReachLiveCallback2D callback,
+                                                    const std::atomic_bool* cancel) {
+    const double epoch_dt = c.regions.empty() ? 120.0 : c.regions.front().dt_s;
+    ReachabilityProblem2D problem = propagate_problem_to_epoch(raw, c.start_time_s, epoch_dt, c.propagation_method);
+    ReachabilitySearchResult2D out;
+    out.config = c;
+    out.start_state = problem.initial_state;
+    out.start_bodies = problem.bodies;
 
-TrajectorySearchSummary2D build_search_summary(
-    const ReachabilitySearchResult2D& legacy,
-    const ReachabilityProblem2D& problem
-) {
-    TrajectorySearchSummary2D out;
-    out.candidates_propagated = legacy.final_live_frame.total_spawned;
-    out.candidates_pruned = legacy.pruned_paths.size();
-    out.feasible_candidates = legacy.ranked_paths.size();
-    out.solutions.reserve(legacy.ranked_paths.size());
+    std::mt19937 rng(c.seed);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::vector<ReachPath2D> live;
+    std::uint64_t next_id = 1;
 
-    for (const auto& path : legacy.ranked_paths) {
-        TrajectorySolution2D sol;
-        sol.id = path.id;
-        sol.final_state = path.final_state;
-        sol.time_of_flight_s = path.time_s;
-        sol.delta_v_used_m_s = path.delta_v_used_m_s;
-        sol.propellant_used_kg = path.propellant_used_kg;
-        sol.arrival_position_error_m = path.miss_distance_m;
-        sol.arrival_relative_speed_m_s = path.final_relative_speed_m_s;
-        sol.feasible = path.success;
-        sol.family_hint = path.classification;
-        sol.provenance.generators = {"adaptive tracer exploration", "sparse phase-space grid"};
-        sol.provenance.active_biases = {
-            reach_orbital_energy_burn_mode_name(legacy.config.policy.orbital_energy_burn_mode),
-            reach_search_focus_name(legacy.config.search_focus)
-        };
-        sol.provenance.fidelity = "exploration";
-        sol.provenance.optimistic_assumptions_used = legacy.config.policy.search_delta_v_budget_multiplier > 1.0;
+    int seed_reference_body = c.tracer_reference_body_index;
+    if (seed_reference_body < 0 || seed_reference_body >= static_cast<int>(problem.bodies.size()))
+        seed_reference_body = strongest_body(problem.bodies, problem.initial_state.r_m);
 
-        sol.trajectory.reserve(path.samples.size());
-        for (const auto& sample : path.samples) {
-            sol.trajectory.push_back({sample.time_s, sample.state, 0.0});
-        }
-        if (sol.trajectory.empty()) sol.trajectory.push_back({path.time_s, path.final_state, 0.0});
-
-        sol.actions.reserve(path.maneuvers.size());
-        for (const auto& m : path.maneuvers) {
-            TrajectoryAction2D a;
-            a.kind = infer_action_kind(m);
-            a.start_time_s = m.time_s;
-            a.delta_v_m_s = m.delta_v_m_s;
-            a.delta_v_magnitude_m_s = m.magnitude_m_s;
-            a.label = m.reason;
-            sol.actions.push_back(a);
-        }
-
-        const auto& c = legacy.config.constraints;
-        sol.constraints.push_back({"maximum time", sol.time_of_flight_s, c.max_time_s,
-            (c.max_time_s - sol.time_of_flight_s) / std::max(1.0, c.max_time_s), sol.time_of_flight_s <= c.max_time_s, true});
-        sol.constraints.push_back({"maximum delta-v", sol.delta_v_used_m_s, c.max_delta_v_m_s,
-            (c.max_delta_v_m_s - sol.delta_v_used_m_s) / std::max(1.0, c.max_delta_v_m_s), sol.delta_v_used_m_s <= c.max_delta_v_m_s, true});
-        sol.constraints.push_back({"arrival position", sol.arrival_position_error_m, c.target.position_tolerance_m,
-            (c.target.position_tolerance_m - sol.arrival_position_error_m) / std::max(1.0, c.target.position_tolerance_m),
-            sol.arrival_position_error_m <= c.target.position_tolerance_m, true});
-        if (c.target.require_velocity) {
-            sol.constraints.push_back({"arrival relative speed", sol.arrival_relative_speed_m_s, c.target.velocity_tolerance_m_s,
-                (c.target.velocity_tolerance_m_s - sol.arrival_relative_speed_m_s) / std::max(1.0, c.target.velocity_tolerance_m_s),
-                sol.arrival_relative_speed_m_s <= c.target.velocity_tolerance_m_s, true});
-        }
-
-        sol.objectives = {
-            {"delta-v", sol.delta_v_used_m_s, true},
-            {"time of flight", sol.time_of_flight_s, true},
-            {"arrival position error", sol.arrival_position_error_m, true},
-            {"arrival relative speed", sol.arrival_relative_speed_m_s, true}
-        };
-        out.solutions.push_back(std::move(sol));
+    BoundOrbitGeometry source_orbit;
+    if (seed_reference_body >= 0)
+        source_orbit = bound_orbit_geometry(problem.initial_state, problem.bodies[seed_reference_body], c.constraints.min_altitude_m);
+    if (c.spawning.initial_mode == ReachInitialSpawnMode2D::FullReferenceOrbit) {
+        if (seed_reference_body < 0)
+            throw std::runtime_error("Full-reference-orbit spawning requires a valid central gravity body.");
+        if (!source_orbit.valid)
+            throw std::runtime_error("The selected tracer source is not on a safe bound osculating orbit around the chosen central gravity body.");
     }
 
-    for (std::size_t i = 0; i < out.solutions.size(); ++i) {
-        bool dominated = false;
-        for (std::size_t j = 0; j < out.solutions.size() && !dominated; ++j) {
-            if (i != j && dominates_solution(out.solutions[j], out.solutions[i])) dominated = true;
-        }
-        out.solutions[i].pareto_nondominated = !dominated;
-    }
-
-    std::unordered_map<std::string, std::size_t> family_by_name;
-    for (std::size_t i = 0; i < out.solutions.size(); ++i) {
-        const std::string name = out.solutions[i].family_hint.empty() ? "unclassified" : out.solutions[i].family_hint;
-        auto it = family_by_name.find(name);
-        if (it == family_by_name.end()) {
-            TrajectoryFamily2D family;
-            family.id = static_cast<std::uint64_t>(out.families.size() + 1);
-            family.name = name;
-            family.description = "Search-discovered family grouped by encounter and maneuver behavior.";
-            family.representative_solution_index = i;
-            family.solution_indices.push_back(i);
-            family.distinguishing_features = {name};
-            family_by_name[name] = out.families.size();
-            out.families.push_back(std::move(family));
+    const ReachRegionResolution2D seed_region = region_for(c, problem.bodies, problem.initial_state.r_m);
+    (void)seed_region;
+    for (std::size_t i = 0; i < c.spawning.initial_tracers; ++i) {
+        ReachPath2D p;
+        p.id = next_id++;
+        p.final_state = problem.initial_state;
+        p.remaining_delta_v_m_s = c.constraints.max_delta_v_m_s;
+        p.reference_body_index = seed_reference_body;
+        p.continuous_thrust_path = c.controls.mode == ReachSearchMode2D::ContinuousBoundary;
+        p.active_gravity_field_index = seed_reference_body;
+        p.continuous_gravity_field_index = seed_reference_body;
+        const ReachBody2D* seed_central_body =
+            seed_reference_body >= 0 && seed_reference_body < static_cast<int>(problem.bodies.size())
+                ? &problem.bodies[seed_reference_body] : nullptr;
+        if (c.spawning.initial_mode == ReachInitialSpawnMode2D::FullReferenceOrbit) {
+            const double f = 2.0 * PI * static_cast<double>(i) / std::max<std::size_t>(1, c.spawning.initial_tracers);
+            const State2D orbit_state = state_on_bound_orbit(source_orbit, problem.bodies[seed_reference_body], f);
+            const Vec2 velocity_delta = deterministic_velocity_perturbation(
+                i, c.spawning.initial_tracers,
+                std::max(0.0, c.spawning.full_orbit_velocity_variation_m_s));
+            p.final_state = safe_initial_state_variation(
+                orbit_state, {0.0, 0.0}, velocity_delta, seed_central_body,
+                c.constraints.min_altitude_m);
         } else {
-            auto& family = out.families[it->second];
-            family.solution_indices.push_back(i);
-            const auto& current = out.solutions[family.representative_solution_index];
-            const auto& candidate = out.solutions[i];
-            if (candidate.pareto_nondominated && !current.pareto_nondominated) family.representative_solution_index = i;
-            else if (candidate.delta_v_used_m_s < current.delta_v_used_m_s) family.representative_solution_index = i;
+            const Vec2 position_delta = deterministic_velocity_perturbation(
+                i, c.spawning.initial_tracers,
+                std::max(0.0, c.spawning.selected_position_variation_m));
+            const Vec2 velocity_delta = deterministic_velocity_perturbation(
+                i, c.spawning.initial_tracers,
+                std::max(0.0, c.spawning.selected_velocity_variation_m_s));
+            p.final_state = safe_initial_state_variation(
+                problem.initial_state, position_delta, velocity_delta, seed_central_body,
+                c.constraints.min_altitude_m);
         }
+        p.samples.push_back({problem.epoch_s, p.final_state, p.remaining_delta_v_m_s, false});
+        update_metrics(p, c, problem.bodies);
+        live.push_back(std::move(p));
     }
 
-    if (out.solutions.empty()) out.warnings.push_back("No feasible trajectory witness was found; this is not proof of unreachability.");
-    if (problem.bodies.empty()) out.warnings.push_back("Search problem had no gravitating bodies.");
+    std::vector<ReachBody2D> bodies = problem.bodies;
+    double elapsed = 0.0;
+    std::size_t spawned = live.size();
+    std::size_t pruned_total = 0;
+    std::size_t terminated_total = 0;
+    int step_index = 0;
+
+    while (elapsed < c.constraints.max_time_s && !live.empty()) {
+        if (cancel && cancel->load()) break;
+        double requested_dt = c.regions.empty() ? 120.0 : c.regions.front().dt_s;
+        for (const auto& path : live)
+            requested_dt = std::min(requested_dt, region_for(c, bodies, path.final_state.r_m).dt_s);
+        const double dt = std::min(std::max(requested_dt, 0.01), c.constraints.max_time_s - elapsed);
+        const double step_start = elapsed;
+        const double epoch_start = problem.epoch_s + step_start;
+        const auto bodies_start = bodies;
+        auto bodies_end = bodies;
+        step_bodies(bodies_end, dt, c.propagation_method);
+        elapsed += dt;
+        const double epoch_now = problem.epoch_s + elapsed;
+
+        std::vector<ReachPath2D> candidates;
+        candidates.reserve(live.size() * 3);
+
+        auto finish_step = [&](ReachPath2D&& path, bool thrusting_this_step, const State2D& step_initial_state) {
+            const bool was_success = path.success;
+            const State2D step_end_state = path.final_state;
+            path.time_s = elapsed;
+            path.thrusted_last_step = thrusting_this_step;
+            update_metrics(path, c, bodies_end);
+
+            const TargetCrossing target_hit = first_target_crossing(c.constraints.target,
+                                                                    bodies_start,
+                                                                    bodies_end,
+                                                                    step_initial_state,
+                                                                    step_end_state);
+            const ImpactCrossing impact_hit = c.pruning.terminate_on_impact
+                ? first_impact_crossing(bodies_start, bodies_end, step_initial_state, step_end_state,
+                                        c.constraints.min_altitude_m)
+                : ImpactCrossing{};
+            const bool new_target_hit = !was_success && target_hit.hit;
+
+            if (new_target_hit && c.pruning.terminate_on_target_hit &&
+                (!impact_hit.hit || target_hit.u <= impact_hit.u + EPS)) {
+                const double hit_time = step_start + target_hit.u * dt;
+                const double hit_epoch = problem.epoch_s + hit_time;
+                path.final_state = target_hit.state;
+                path.time_s = hit_time;
+                path.success = true;
+                path.miss_distance_m = target_hit.miss_distance_m;
+                path.final_relative_speed_m_s = target_hit.relative_speed_m_s;
+                if (path.samples.empty() || std::abs(path.samples.back().time_s - hit_epoch) > EPS)
+                    path.samples.push_back({hit_epoch, path.final_state, path.remaining_delta_v_m_s, path.thrusted_last_step});
+                path.events.push_back({ReachEventKind::TargetHit, "target tolerance crossed", hit_epoch,
+                                       path.final_state, c.constraints.target.target_body_index,
+                                       path.miss_distance_m});
+                out.successful_paths.push_back(std::move(path));
+                ++terminated_total;
+                return;
+            }
+
+            if (impact_hit.hit) {
+                if (new_target_hit && target_hit.u <= impact_hit.u + EPS) {
+                    path.success = true;
+                    path.events.push_back({ReachEventKind::TargetHit, "target tolerance crossed",
+                                           problem.epoch_s + step_start + target_hit.u * dt,
+                                           target_hit.state, c.constraints.target.target_body_index,
+                                           target_hit.miss_distance_m});
+                }
+                const double hit_time = step_start + impact_hit.u * dt;
+                const double hit_epoch = problem.epoch_s + hit_time;
+                path.final_state = impact_hit.state;
+                path.time_s = hit_time;
+                const auto bodies_at_impact = interpolate_bodies(bodies_start, bodies_end, impact_hit.u);
+                update_metrics(path, c, bodies_at_impact);
+                if (path.samples.empty() || std::abs(path.samples.back().time_s - hit_epoch) > EPS)
+                    path.samples.push_back({hit_epoch, path.final_state, path.remaining_delta_v_m_s, path.thrusted_last_step});
+                path.events.push_back({ReachEventKind::Impact, "impact / altitude violation", hit_epoch,
+                                       path.final_state, impact_hit.body_index, 0.0});
+                if (path.success) {
+                    path.classification = "target reached before impact";
+                    out.successful_paths.push_back(std::move(path));
+                } else {
+                    path.classification = "impact";
+                    out.terminated_paths.push_back(std::move(path));
+                }
+                ++terminated_total;
+                return;
+            }
+
+            if (new_target_hit) {
+                path.success = true;
+                path.miss_distance_m = std::min(path.miss_distance_m, target_hit.miss_distance_m);
+                path.final_relative_speed_m_s = target_hit.relative_speed_m_s;
+                path.events.push_back({ReachEventKind::TargetHit, "target tolerance crossed",
+                                       problem.epoch_s + step_start + target_hit.u * dt,
+                                       target_hit.state, c.constraints.target.target_body_index,
+                                       target_hit.miss_distance_m});
+            }
+            if (path.samples.empty() || epoch_now - path.samples.back().time_s >= c.record_interval_s)
+                path.samples.push_back({epoch_now, path.final_state, path.remaining_delta_v_m_s, path.thrusted_last_step});
+            candidates.push_back(std::move(path));
+        };
+
+        for (auto p : live) {
+            ReachRegionResolution2D region = region_for(c, bodies_start, p.final_state.r_m);
+            OrbitalEventInfo event = orbital_events(p, c, bodies_start);
+            if (event.periapsis_crossing) p.events.push_back({ReachEventKind::Periapsis, "periapsis", epoch_start, p.final_state, event.body_index, event.radius_m});
+            if (event.apoapsis_crossing) p.events.push_back({ReachEventKind::Apoapsis, "apoapsis", epoch_start, p.final_state, event.body_index, event.radius_m});
+
+            if (c.controls.mode == ReachSearchMode2D::ContinuousBoundary) {
+                const bool can_branch = c.spawning.enable_children && p.generation < c.spawning.max_generation;
+                const bool start_now = !p.continuous_burn_active && should_burn_now(c, p, event, dt, rng);
+
+                if (!p.continuous_burn_active && !start_now) {
+                    const State2D step_initial_state = p.final_state;
+                    p.final_state = step_state_moving(bodies_start, bodies_end, p.final_state, dt, {0.0,0.0}, c.propagation_method);
+                    finish_step(std::move(p), false, step_initial_state);
+                    continue;
+                }
+
+                if (!p.continuous_burn_active && start_now && can_branch) {
+                    ReachPath2D coast = p;
+                    const State2D coast_initial_state = coast.final_state;
+                    coast.final_state = step_state_moving(bodies_start, bodies_end, coast.final_state, dt, {0.0,0.0}, c.propagation_method);
+                    finish_step(std::move(coast), false, coast_initial_state);
+
+                    const auto dirs = direction_proposals(c, region, bodies_start, p, event, c.controls.direction_samples, rng);
+                    const auto accels = continuous_acceleration_proposals(c);
+                    for (double a : accels) for (const Vec2& d : dirs) {
+                        if (a <= 0.0) continue;
+                        const double proposed_dv = std::min(p.remaining_delta_v_m_s, a * dt);
+                        if (!initial_action_preserves_safe_orbit(p, proposed_dv * safe_unit(d), bodies_start, c))
+                            continue;
+                        ReachPath2D ch = p;
+                        ch.id = next_id++;
+                        ch.parent_id = p.id;
+                        ch.generation = p.generation + 1;
+                        ch.birth_time_s = step_start;
+                        ch.continuous_burn_active = true;
+                        ch.continuous_burn_start_time_s = epoch_start;
+                        ch.continuous_burn_end_time_s = 1.0e300;
+                        ch.continuous_thrust_direction = safe_unit(d);
+                        ch.continuous_gravity_field_index = active_gravity_body(c, bodies_start, ch.final_state.r_m,
+                                                                                ch.active_gravity_field_index,
+                                                                                ch.reference_body_index);
+                        ch.active_gravity_field_index = ch.continuous_gravity_field_index;
+                        ch.continuous_orbital_direction_sign = orbital_direction_sign(
+                            c, ch, bodies_start, ch.continuous_gravity_field_index, d);
+                        ch.continuous_thrust_accel_m_s2 = a;
+                        ch.maneuvers.push_back({epoch_start, {0.0,0.0}, 0.0, proposal_reason(event, true)});
+                        ch.events.push_back({ReachEventKind::Spawn, "continuous-thrust child", epoch_start, ch.final_state, event.body_index, a});
+                        const State2D child_initial_state = ch.final_state;
+                        const double dv = std::min(ch.remaining_delta_v_m_s, a * dt);
+                        const double actual_a = dt > 0.0 ? dv / dt : 0.0;
+                        const Vec2 thrust_dir = continuous_control_direction(c, ch, bodies_start, ch.continuous_gravity_field_index);
+                        ch.continuous_thrust_direction = thrust_dir;
+                        ch.final_state = step_state_moving(bodies_start, bodies_end, ch.final_state, dt, actual_a * thrust_dir, c.propagation_method);
+                        ch.delta_v_used_m_s += dv;
+                        ch.remaining_delta_v_m_s -= dv;
+                        if (ch.remaining_delta_v_m_s <= EPS) {
+                            ch.continuous_burn_active = false;
+                            ch.continuous_burn_end_time_s = epoch_now;
+                            ch.events.push_back({ReachEventKind::FuelDepleted, "continuous Δv budget depleted", epoch_now, ch.final_state, -1, 0.0});
+                        }
+                        ++spawned;
+                        finish_step(std::move(ch), actual_a > 0.0, child_initial_state);
+                    }
+                    continue;
+                }
+
+                if (!p.continuous_burn_active && start_now) {
+                    const auto dirs = direction_proposals(c, region, bodies_start, p, event, c.controls.direction_samples, rng);
+                    const auto accels = continuous_acceleration_proposals(c);
+                    if (!dirs.empty() && !accels.empty()) {
+                        const Vec2 proposed_direction = dirs[static_cast<std::size_t>(p.id) % dirs.size()];
+                        const double proposed_acceleration = accels[static_cast<std::size_t>(p.id) % accels.size()];
+                        const double proposed_dv = std::min(p.remaining_delta_v_m_s, proposed_acceleration * dt);
+                        if (initial_action_preserves_safe_orbit(
+                                p, proposed_dv * safe_unit(proposed_direction), bodies_start, c)) {
+                            p.continuous_burn_active = true;
+                            p.continuous_burn_start_time_s = epoch_start;
+                            p.continuous_burn_end_time_s = 1.0e300;
+                            p.continuous_thrust_direction = proposed_direction;
+                            p.continuous_gravity_field_index = active_gravity_body(c, bodies_start, p.final_state.r_m,
+                                                                                   p.active_gravity_field_index,
+                                                                                   p.reference_body_index);
+                            p.active_gravity_field_index = p.continuous_gravity_field_index;
+                            p.continuous_orbital_direction_sign = orbital_direction_sign(
+                                c, p, bodies_start, p.continuous_gravity_field_index, p.continuous_thrust_direction);
+                            p.continuous_thrust_accel_m_s2 = proposed_acceleration;
+                            p.maneuvers.push_back({epoch_start, {0.0,0.0}, 0.0, proposal_reason(event, true)});
+                        }
+                    }
+                }
+
+                if (p.continuous_burn_active) {
+                    const State2D step_initial_state = p.final_state;
+                    const int field = active_gravity_body(c, bodies_start, p.final_state.r_m,
+                                                          p.continuous_gravity_field_index,
+                                                          p.reference_body_index);
+                    bool change_direction = c.controls.continuous_direction_policy == ReachContinuousDirectionPolicy2D::Unrestricted;
+                    if (c.controls.continuous_direction_policy == ReachContinuousDirectionPolicy2D::ChangeOnGravityFieldEntry && field != p.continuous_gravity_field_index)
+                        change_direction = true;
+                    if (change_direction) {
+                        const auto dirs = direction_proposals(c, region, bodies_start, p, event, c.controls.direction_samples, rng);
+                        if (!dirs.empty()) {
+                            p.continuous_thrust_direction = dirs[static_cast<std::size_t>(p.id + step_index) % dirs.size()];
+                            p.continuous_orbital_direction_sign = orbital_direction_sign(
+                                c, p, bodies_start, field, p.continuous_thrust_direction);
+                        }
+                        p.continuous_gravity_field_index = field;
+                        p.active_gravity_field_index = field;
+                    }
+                    const double dv = std::min(p.remaining_delta_v_m_s, p.continuous_thrust_accel_m_s2 * dt);
+                    const double actual_a = dt > 0.0 ? dv / dt : 0.0;
+                    const Vec2 thrust_dir = continuous_control_direction(c, p, bodies_start, field);
+                    p.continuous_thrust_direction = thrust_dir;
+                    p.final_state = step_state_moving(bodies_start, bodies_end, p.final_state, dt, actual_a * thrust_dir, c.propagation_method);
+                    p.delta_v_used_m_s += dv;
+                    p.remaining_delta_v_m_s -= dv;
+                    if (p.remaining_delta_v_m_s <= EPS) {
+                        p.continuous_burn_active = false;
+                        p.continuous_burn_end_time_s = epoch_now;
+                        p.events.push_back({ReachEventKind::FuelDepleted, "continuous Δv budget depleted", epoch_now, p.final_state, -1, 0.0});
+                    }
+                    finish_step(std::move(p), actual_a > 0.0, step_initial_state);
+                } else {
+                    const State2D step_initial_state = p.final_state;
+                    p.final_state = step_state_moving(bodies_start, bodies_end, p.final_state, dt, {0.0,0.0}, c.propagation_method);
+                    finish_step(std::move(p), false, step_initial_state);
+                }
+                continue;
+            }
+
+            const bool burn_now = should_burn_now(c, p, event, dt, rng);
+            const bool can_branch = c.spawning.enable_children && p.generation < c.spawning.max_generation;
+            if (can_branch || !burn_now) {
+                ReachPath2D coast = p;
+                const State2D coast_initial_state = coast.final_state;
+                coast.final_state = step_state_moving(bodies_start, bodies_end, coast.final_state, dt, {0.0,0.0}, c.propagation_method);
+                finish_step(std::move(coast), false, coast_initial_state);
+            }
+            if (!burn_now) continue;
+
+            const auto magnitudes = magnitude_proposals(c, region, p, event, rng);
+            const auto directions = direction_proposals(c, region, bodies_start, p, event, c.controls.direction_samples, rng);
+            if (magnitudes.empty() || directions.empty()) {
+                // A proposal may be rejected by the reserve/minimum-step rules.
+                // Never delete the only continuation merely because no legal
+                // burn action exists at this instant.
+                if (!can_branch) {
+                    ReachPath2D coast = p;
+                    const State2D coast_initial_state = coast.final_state;
+                    coast.final_state = step_state_moving(bodies_start, bodies_end, coast.final_state, dt,
+                                                          {0.0,0.0}, c.propagation_method);
+                    finish_step(std::move(coast), false, coast_initial_state);
+                }
+                continue;
+            }
+
+            if (!can_branch) {
+                ReachPath2D burned = p;
+                const double dv = magnitudes[static_cast<std::size_t>(uniform(rng) * magnitudes.size()) % magnitudes.size()];
+                const Vec2 dir = directions[static_cast<std::size_t>(uniform(rng) * directions.size()) % directions.size()];
+                if (!initial_action_preserves_safe_orbit(burned, dv * dir, bodies_start, c)) {
+                    ReachPath2D coast = p;
+                    const State2D coast_initial_state = coast.final_state;
+                    coast.final_state = step_state_moving(bodies_start, bodies_end, coast.final_state, dt,
+                                                          {0.0, 0.0}, c.propagation_method);
+                    finish_step(std::move(coast), false, coast_initial_state);
+                    continue;
+                }
+                if (burned.samples.empty() || std::abs(burned.samples.back().time_s - epoch_start) > EPS)
+                    burned.samples.push_back({epoch_start, burned.final_state, burned.remaining_delta_v_m_s, false});
+                burned.final_state.v_m_s += dv * dir;
+                burned.delta_v_used_m_s += dv;
+                burned.remaining_delta_v_m_s -= dv;
+                burned.last_burn_time_s = step_start;
+                burned.maneuvers.push_back({epoch_start, dv * dir, dv, proposal_reason(event, false)});
+                burned.events.push_back({ReachEventKind::Burn, "discrete burn", epoch_start, burned.final_state, event.body_index, dv});
+                burned.samples.push_back({epoch_start, burned.final_state, burned.remaining_delta_v_m_s, true});
+                const State2D burned_initial_state = burned.final_state;
+                burned.final_state = step_state_moving(bodies_start, bodies_end, burned.final_state, dt, {0.0,0.0}, c.propagation_method);
+                finish_step(std::move(burned), true, burned_initial_state);
+                continue;
+            }
+
+            std::vector<std::pair<double, Vec2>> actions;
+            if (c.spawning.spawn_each_delta_v_step) {
+                for (double dv : magnitudes) for (const Vec2& dir : directions)
+                    actions.push_back({dv, dir});
+            } else {
+                const int limit = std::max(1, c.spawning.children_per_spawn);
+                for (int n = 0; n < limit; ++n) {
+                    const double dv = magnitudes[static_cast<std::size_t>(n) % magnitudes.size()];
+                    const Vec2 dir = directions[(static_cast<std::size_t>(n) +
+                                                 static_cast<std::size_t>(n) / magnitudes.size()) % directions.size()];
+                    actions.push_back({dv, dir});
+                }
+            }
+            for (const auto& [dv, dir] : actions) {
+                if (!initial_action_preserves_safe_orbit(p, dv * dir, bodies_start, c))
+                    continue;
+                ReachPath2D ch = p;
+                ch.id = next_id++;
+                ch.parent_id = p.id;
+                ch.generation = p.generation + 1;
+                ch.birth_time_s = step_start;
+                ch.gap_filler = event.encounter || p.novelty >= c.pruning.novelty_state_fraction;
+                if (ch.samples.empty() || std::abs(ch.samples.back().time_s - epoch_start) > EPS)
+                    ch.samples.push_back({epoch_start, ch.final_state, ch.remaining_delta_v_m_s, false});
+                ch.final_state.v_m_s += dv * dir;
+                ch.delta_v_used_m_s += dv;
+                ch.remaining_delta_v_m_s -= dv;
+                ch.last_burn_time_s = step_start;
+                const std::string reason = proposal_reason(event, false);
+                ch.maneuvers.push_back({epoch_start, dv * dir, dv, reason});
+                ch.events.push_back({ReachEventKind::Spawn, "burn child", epoch_start, ch.final_state, event.body_index, dv});
+                ch.events.push_back({ReachEventKind::Burn, reason, epoch_start, ch.final_state, event.body_index, dv});
+                ch.samples.push_back({epoch_start, ch.final_state, ch.remaining_delta_v_m_s, true});
+                const State2D child_initial_state = ch.final_state;
+                ch.final_state = step_state_moving(bodies_start, bodies_end, ch.final_state, dt, {0.0,0.0}, c.propagation_method);
+                ++spawned;
+                finish_step(std::move(ch), true, child_initial_state);
+            }
+        }
+
+        bodies = std::move(bodies_end);
+        std::unordered_map<PhaseGridCellKey2D, std::vector<ReachPath2D>, PhaseGridCellHasher2D> bins;
+        for (auto& p : candidates) {
+            const auto rr = region_for(c, bodies, p.final_state.r_m);
+            bins[key_for(p, rr)].push_back(std::move(p));
+        }
+        live.clear();
+        std::set<std::tuple<long long,long long,long long>> occupied_position_cells;
+        for (const auto& kv : bins) occupied_position_cells.insert({kv.first.ix, kv.first.iy, kv.first.it});
+        for (auto& kv : bins) {
+            auto& cell_paths = kv.second;
+            auto& stats = out.occupied_cells[kv.first];
+            stats.count += static_cast<int>(cell_paths.size());
+            bool boundary = true;
+            if (c.pruning.remove_boundary_interior && c.controls.mode == ReachSearchMode2D::ContinuousBoundary) {
+                const auto has = [&](long long x,long long y){return occupied_position_cells.count({x,y,kv.first.it})>0;};
+                boundary = !(has(kv.first.ix+1,kv.first.iy) && has(kv.first.ix-1,kv.first.iy) && has(kv.first.ix,kv.first.iy+1) && has(kv.first.ix,kv.first.iy-1));
+            }
+            if (c.pruning.remove_boundary_interior && c.controls.mode == ReachSearchMode2D::ContinuousBoundary && !boundary) {
+                stats.pruned += static_cast<int>(cell_paths.size());
+                pruned_total += cell_paths.size();
+                for (auto& path : cell_paths) {
+                    path.pruned = true;
+                    path.classification = "interior-boundary-pruned";
+                    path.events.push_back({ReachEventKind::Pruned, "interior of reachable boundary", problem.epoch_s + elapsed, path.final_state, -1, 0.0});
+                    out.terminated_paths.push_back(std::move(path));
+                }
+                continue;
+            }
+            const auto rr = region_for(c, bodies, cell_paths.front().final_state.r_m);
+            density_prune_cell(cell_paths, c, rr, bodies, stats, pruned_total, live, out.terminated_paths);
+        }
+
+        if (callback && (!c.calculate_first || step_index % 10 == 0)) {
+            LiveTracerFrame2D frame;
+            frame.time_s = problem.epoch_s + elapsed;
+            frame.progress_01 = std::min(1.0, elapsed / c.constraints.max_time_s);
+            frame.stage = c.controls.mode == ReachSearchMode2D::ContinuousBoundary ? "Tracing continuous reachable boundary" : "Exploring discrete-burn reachability";
+            frame.total_spawned = spawned;
+            frame.total_pruned = pruned_total;
+            frame.total_terminated = terminated_total;
+            frame.occupied_cells = out.occupied_cells.size();
+            frame.delta_v_budget_m_s = c.constraints.max_delta_v_m_s;
+            frame.bodies = bodies;
+            for (const auto& p : live) {
+                frame.live_states.push_back(p.final_state);
+                frame.live_burn_counts.push_back(static_cast<int>(p.maneuvers.size()));
+                frame.live_remaining_delta_v_m_s.push_back(p.remaining_delta_v_m_s);
+                frame.live_thrusting.push_back(p.thrusted_last_step);
+                frame.live_thrust_accel_m_s2.push_back(p.thrusted_last_step ? p.continuous_thrust_accel_m_s2 : 0.0);
+            }
+            for (const auto& p : out.successful_paths) frame.success_states.push_back(p.final_state);
+            callback(frame);
+            out.final_live_frame = frame;
+        }
+        ++step_index;
+    }
+
+    for (auto& p : live) {
+        update_metrics(p, c, bodies);
+        p.classification = classify_reach_path(p);
+        ensure_final_sample(p);
+        if (p.success) out.successful_paths.push_back(std::move(p));
+        else out.near_miss_paths.push_back(std::move(p));
+    }
+    for (auto& p : out.terminated_paths) {
+        if (p.classification == "unclassified") p.classification = classify_reach_path(p);
+        ensure_final_sample(p);
+    }
+    for (auto& p : out.successful_paths) ensure_final_sample(p);
+    std::sort(out.terminated_paths.begin(), out.terminated_paths.end(), near_miss_order);
+    std::sort(out.near_miss_paths.begin(), out.near_miss_paths.end(), near_miss_order);
+    if (c.max_saved_near_misses > 0 && out.near_miss_paths.size() > c.max_saved_near_misses) out.near_miss_paths.resize(c.max_saved_near_misses);
+    std::sort(out.successful_paths.begin(), out.successful_paths.end(), near_miss_order);
+    if (c.max_saved_successes > 0 && out.successful_paths.size() > c.max_saved_successes) out.successful_paths.resize(c.max_saved_successes);
+    for (auto& p : out.successful_paths) p.classification = classify_reach_path(p);
+    cluster_paths(out.successful_paths, out.clusters);
+    out.final_live_frame.progress_01 = 1.0;
+    out.final_live_frame.stage = "Complete";
+    out.final_live_frame.total_spawned = spawned;
+    out.final_live_frame.total_pruned = pruned_total;
+    out.final_live_frame.total_terminated = terminated_total;
+    out.final_live_frame.delta_v_budget_m_s = c.constraints.max_delta_v_m_s;
+    out.final_live_frame.time_s = problem.epoch_s + elapsed;
+    out.final_live_frame.bodies = bodies;
     return out;
 }
 
-ReachabilitySearchResult2D run_reachability_search(const ReachabilityProblem2D& input_problem, const ReachabilitySearchConfig2D& config, ReachLiveCallback2D live_callback) {
-    ReachabilitySearchResult2D result;
-    result.config = config;
-
-    ReachabilityProblem2D problem = input_problem;
-    precompute_body_ephemerides(problem, config.constraints.max_time_s, config.dt_s);
-
-    std::mt19937 rng(config.policy.seed);
-    std::uniform_real_distribution<double> u(0.0, 1.0);
-    const bool refine = config.refinement.enabled || config.search_focus == ReachSearchFocus2D::ExploreNearbySelectedRoute;
-    std::normal_distribution<double> pos_noise(0.0, refine ? std::max(1.0, config.refinement.initial_position_sigma_m)
-                                                            : std::max(0.0, config.policy.initial_position_noise_m));
-    std::normal_distribution<double> vel_noise(0.0, refine ? std::max(0.01, config.refinement.initial_velocity_sigma_m_s)
-                                                            : std::max(0.0, config.policy.initial_velocity_noise_m_s));
-    std::uniform_real_distribution<double> anomaly_dist(0.0, 2.0 * M_PI);
-    std::normal_distribution<double> burn_time_noise(0.0, std::max(0.0, config.refinement.maneuver_time_sigma_s));
-    std::normal_distribution<double> burn_mag_noise(1.0, std::max(0.0, config.refinement.maneuver_magnitude_sigma_fraction));
-    std::normal_distribution<double> burn_dir_noise(0.0, std::max(0.0, config.refinement.maneuver_direction_sigma_rad));
-    std::uniform_real_distribution<double> impulse_dist(0.10, 1.0);
-
-    std::vector<RuntimeTracer2D> live;
-    live.reserve(config.initial_tracers * 2);
-    std::uint64_t next_id = 1;
-
-    for (std::size_t i = 0; i < config.initial_tracers; ++i) {
-        State2D s = refine
-            ? config.refinement.seed_initial_state
-            : make_initial_tracer_state(problem, config, i, rng, anomaly_dist, pos_noise, vel_noise);
-
-        if (refine) {
-            s.r_m += {pos_noise(rng), pos_noise(rng)};
-            s.v_m_s += {vel_noise(rng), vel_noise(rng)};
-        }
-        RuntimeTracer2D tr;
-        tr.path = make_path_from_state(next_id++, s, problem.propellant_mass_kg);
-        tr.thrust_dir = biased_burn_direction(problem, config, s, 0.0, rng);
-        tr.hold_remaining_s = sample_thrust_hold_s(config.policy, rng);
-        tr.thrusting = choose_thrusting(config.policy, config.policy.thrust_probability_per_step, rng);
-        if (refine) {
-            for (const auto& m : config.refinement.maneuvers) {
-                ReachRouteSeedManeuver2D sm = m;
-                sm.time_s = std::max(0.0, m.time_s + burn_time_noise(rng));
-                const double scale = std::max(0.02, burn_mag_noise(rng));
-                sm.delta_v_m_s = scale * rotate(m.delta_v_m_s, burn_dir_noise(rng));
-                sm.magnitude_m_s = norm(sm.delta_v_m_s);
-                tr.seed_maneuvers.push_back(sm);
-            }
-            std::sort(tr.seed_maneuvers.begin(), tr.seed_maneuvers.end(), [](const auto& a, const auto& b){ return a.time_s < b.time_s; });
-        }
-        live.push_back(tr);
+ReachabilitySearchResult2D refine_reachability_paths(const ReachabilityProblem2D& p,
+                                                      const ReachabilitySearchConfig2D& base,
+                                                      const std::vector<ReachPath2D>& seeds,
+                                                      int factor,
+                                                      ReachLiveCallback2D callback,
+                                                      const std::atomic_bool* cancel) {
+    ReachabilitySearchConfig2D c = base;
+    c.seed += 991;
+    c.spawning.initial_tracers = std::max<std::size_t>(100, seeds.size() * 100);
+    c.spawning.children_per_spawn = std::max(2, base.spawning.children_per_spawn + 1);
+    for (auto& r : c.regions) {
+        r.dt_s /= std::max(1, factor);
+        r.position_cell_m /= std::max(1, factor);
+        r.velocity_cell_m_s /= std::max(1, factor);
+        r.delta_v_step_m_s /= std::max(1, factor);
+        r.burn_angle_step_deg /= std::max(1, factor);
     }
-
-    const int max_steps = static_cast<int>(std::ceil(config.constraints.max_time_s / std::max(1.0, config.dt_s)));
-    LiveTracerFrame2D last_frame;
-    last_frame.total_spawned = live.size();
-    std::unordered_map<BoundaryFrontierKey2D, BoundaryFrontierStats2D, BoundaryFrontierHasher2D> boundary_frontier;
-
-    for (int step = 0; step < max_steps && !live.empty(); ++step) {
-        if (config.should_cancel && config.should_cancel()) break;
-        const double t = step * config.dt_s;
-        const double step_dt_s = std::min(config.dt_s, std::max(0.0, config.constraints.max_time_s - t));
-        if (step_dt_s <= 0.0) break;
-        std::vector<RuntimeTracer2D> next;
-        next.reserve(std::min<std::size_t>(config.grid.max_live_tracers, live.size() * 2));
-        LiveTracerFrame2D frame;
-        frame.time_s = t;
-        frame.total_spawned = last_frame.total_spawned;
-
-        for (auto tracer : live) {
-            if (config.should_cancel && config.should_cancel()) break;
-            ReachPath2D& path = tracer.path;
-            State2D prev = path.final_state;
-            State2D cur = prev;
-            bool pruned = false;
-            bool continuous_active_this_step = false;
-            bool impulse_fired_this_step = false;
-            Vec2 control_accel{0.0, 0.0};
-
-            double remaining_dv = std::max(0.0, config.constraints.max_delta_v_m_s - path.delta_v_used_m_s);
-
-            // Nearby-route exploration: replay a perturbed version of the selected
-            // route's burn schedule, while still allowing a small amount of new local
-            // exploration. This answers "how flexible is this path plan?"
-            while (refine && tracer.next_seed_maneuver < tracer.seed_maneuvers.size()
-                   && tracer.seed_maneuvers[tracer.next_seed_maneuver].time_s <= t
-                   && remaining_dv > 1.0) {
-                const auto& sm = tracer.seed_maneuvers[tracer.next_seed_maneuver++];
-                const double requested = sm.magnitude_m_s;
-                const double dv_mag = clamp_dv_to_budget(problem, path, config, requested);
-                if (dv_mag > 1e-9) {
-                    const Vec2 dir = safe_unit(sm.delta_v_m_s);
-                    const Vec2 dv = dv_mag * dir;
-                    cur.v_m_s += dv;
-                    consume_delta_v(path, problem, dv_mag);
-                    if (path.maneuvers.size() < 160) path.maneuvers.push_back({t, dv, dv_mag, "nearby route replay"});
-                    if (path.events.size() < 256) path.events.push_back({ReachEventKind::Burn, "nearby route replay", t, cur, -1, dv_mag});
-                }
-                remaining_dv = std::max(0.0, config.constraints.max_delta_v_m_s - path.delta_v_used_m_s);
-            }
-
-            // Random high-impulse finite burns. These used to be instantaneous
-            // velocity jumps; now they are modeled as short high-thrust arcs so
-            // the trajectory bends during the burn and remains physically easier
-            // to inspect. Timing can be random, orbital-energy biased, or
-            // orbital-energy-only depending on the GUI setting.
-            if (mode_has_impulses(config.policy.control_mode) && remaining_dv > 1.0 && config.policy.random_burns) {
-                if (tracer.high_impulse_remaining_s <= 0.0) {
-                    double prob = config.policy.burn_probability_per_step;
-                    const auto energy = orbital_energy_opportunity(problem, cur, t);
-                    const auto energy_mode = effective_orbital_energy_mode(config.policy);
-                    if (energy_mode == ReachOrbitalEnergyBurnMode2D::OrbitalEnergyBiased) prob *= energy.factor;
-                    if (energy_mode == ReachOrbitalEnergyBurnMode2D::OrbitalEnergyOnly && !energy.is_useful_window) prob = 0.0;
-                    if (refine) prob *= std::clamp(config.refinement.extra_random_burn_probability_scale, 0.0, 1.0);
-                    if (u(rng) < std::min(0.85, prob)) {
-                        std::uniform_real_distribution<double> dur_dist(
-                            std::max(1.0, config.policy.high_impulse_min_burn_s),
-                            std::max(std::max(1.0, config.policy.high_impulse_min_burn_s), config.policy.high_impulse_max_burn_s));
-                        const double accel = std::max(0.0, config.policy.high_impulse_accel_m_s2);
-                        const double raw_duration = dur_dist(rng);
-                        const double factor = energy_mode == ReachOrbitalEnergyBurnMode2D::None ? 1.0 : energy.factor;
-                        const double requested_total = std::min(effective_max_impulse_m_s(config.policy) * impulse_dist(rng) * factor,
-                                                                accel * raw_duration);
-                        const double allowed_total = clamp_dv_to_budget(problem, path, config, requested_total);
-                        if (allowed_total > 1e-9 && accel > 1e-12) {
-                            tracer.high_impulse_dir = biased_burn_direction(problem, config, cur, t, rng);
-                            tracer.high_impulse_accel_m_s2 = accel;
-                            tracer.high_impulse_remaining_s = std::max(1.0, allowed_total / accel);
-                        }
-                    }
-                }
-
-                if (tracer.high_impulse_remaining_s > 0.0 && remaining_dv > 1.0) {
-                    const double active_dt = std::min(step_dt_s, tracer.high_impulse_remaining_s);
-                    const double requested_dv = tracer.high_impulse_accel_m_s2 * active_dt;
-                    const double achieved_dv = clamp_dv_to_budget(problem, path, config, requested_dv);
-                    if (achieved_dv > 1e-9 && step_dt_s > 0.0) {
-                        control_accel += (achieved_dv / step_dt_s) * safe_unit(tracer.high_impulse_dir);
-                        consume_delta_v(path, problem, achieved_dv);
-                        tracer.high_impulse_remaining_s = std::max(0.0, tracer.high_impulse_remaining_s - active_dt);
-                        ++frame.impulse_burns_this_frame;
-                        impulse_fired_this_step = true;
-                        if (path.maneuvers.size() < 160 && (path.maneuvers.empty() || t - path.maneuvers.back().time_s >= 60.0)) {
-                            const Vec2 dv = achieved_dv * safe_unit(tracer.high_impulse_dir);
-                            path.maneuvers.push_back({t, dv, achieved_dv, "high-impulse finite burn"});
-                            if (path.events.size() < 256) path.events.push_back({ReachEventKind::Burn, "high-impulse finite burn", t, cur, -1, achieved_dv});
-                        }
-                    } else {
-                        tracer.high_impulse_remaining_s = 0.0;
-                    }
-                }
-            }
-
-            // Continuous-thrust spray. This is the important fix: tracers now act like
-            // fuel-limited spacecraft, not passive particles with occasional tiny kicks.
-            remaining_dv = std::max(0.0, config.constraints.max_delta_v_m_s - path.delta_v_used_m_s);
-            if (mode_has_continuous(config.policy.control_mode) && remaining_dv > 0.25) {
-                tracer.hold_remaining_s -= step_dt_s;
-                if (tracer.hold_remaining_s <= 0.0) {
-                    tracer.thrust_dir = raw_spray_direction(problem, config, cur, t, rng);
-                    tracer.hold_remaining_s = sample_thrust_hold_s(config.policy, rng);
-                    double thrust_prob = config.policy.thrust_probability_per_step;
-                    const auto energy = orbital_energy_opportunity(problem, cur, t);
-                    const auto energy_mode = effective_orbital_energy_mode(config.policy);
-                    if (energy_mode == ReachOrbitalEnergyBurnMode2D::OrbitalEnergyBiased) thrust_prob = std::min(0.96, thrust_prob * (0.65 + 0.25 * energy.factor));
-                    if (energy_mode == ReachOrbitalEnergyBurnMode2D::OrbitalEnergyOnly && !energy.is_useful_window && config.policy.thrust_arc_mode != ReachThrustArcMode2D::FullContinuous) thrust_prob = 0.0;
-                    tracer.thrusting = choose_thrusting(config.policy, thrust_prob, rng);
-                }
-
-                if (tracer.thrusting) {
-                    double accel = effective_continuous_accel_m_s2(config.policy);
-                    if (problem.max_thrust_N > 0.0) {
-                        const double wet = std::max(1.0, problem.dry_mass_kg + path.remaining_propellant_kg);
-                        accel = std::min(accel, problem.max_thrust_N / wet);
-                    }
-                    const double requested_dv = accel * step_dt_s;
-                    const double achieved_dv = clamp_dv_to_budget(problem, path, config, requested_dv);
-                    if (achieved_dv > 1e-9 && step_dt_s > 0.0) {
-                        control_accel += (achieved_dv / step_dt_s) * safe_unit(tracer.thrust_dir);
-                        consume_delta_v(path, problem, achieved_dv);
-                        ++frame.continuous_burns_this_frame;
-                        continuous_active_this_step = true;
-                        if (path.maneuvers.size() < 96 && (path.maneuvers.empty() || t - path.maneuvers.back().time_s >= config.policy.thrust_direction_hold_s * 0.8)) {
-                            path.maneuvers.push_back({t, achieved_dv * safe_unit(tracer.thrust_dir), achieved_dv, "continuous thrust spray"});
-                        }
-                    }
-                }
-            }
-
-            if (path.remaining_propellant_kg <= config.constraints.propellant_reserve_kg && path.delta_v_used_m_s >= config.constraints.max_delta_v_m_s - 1e-6) {
-                if (!has_event(path, ReachEventKind::FuelDepleted)) path.events.push_back({ReachEventKind::FuelDepleted, "fuel/dv depleted", t, cur, -1, path.remaining_propellant_kg});
-            }
-
-            cur = controlled_verlet_step(problem.bodies, cur, t, step_dt_s, control_accel);
-            path.time_s = t + step_dt_s;
-            path.final_state = cur;
-
-            detect_events(problem, config, path, prev, cur, path.time_s);
-            push_sample_if_needed(path, cur, path.time_s, config.record_interval_s);
-            update_miss_metrics(problem, path, config.constraints.target);
-
-            int bad_body = -1;
-            double bad_alt = 0.0;
-            if (violates_altitude(problem, cur, path.time_s, config.constraints.min_altitude_m, bad_body, bad_alt)) {
-                if (path.events.size() < 256) path.events.push_back({ReachEventKind::ConstraintViolation, "minimum altitude", path.time_s, cur, bad_body, bad_alt});
-                pruned = true;
-            }
-            const double search_dv_budget = config.constraints.max_delta_v_m_s * std::max(1.0, config.policy.search_delta_v_budget_multiplier);
-            if (path.delta_v_used_m_s > search_dv_budget + 1e-6) pruned = true;
-
-            if (!pruned && !tracer.target_reached && target_hit(problem, cur, config.constraints.target, path.time_s)) {
-                tracer.target_reached = true;
-                tracer.target_reached_time_s = path.time_s;
-                path.target_hit_time_s = path.time_s;
-                if (!has_event(path, ReachEventKind::TargetHit)) {
-                    path.events.push_back({ReachEventKind::TargetHit, "target window entered", path.time_s, cur, -1, path.miss_distance_m});
-                }
-            }
-
-            if (!pruned && tracer.target_reached && !tracer.success_ranked && should_rank_post_target_success(path, config)) {
-                path.success = true;
-                path.classification = classify_reach_path(path);
-                path.score = score_path(path, config);
-                result.ranked_paths.push_back(path);
-                tracer.success_ranked = true;
-                ++frame.successes_this_frame;
-                add_limited_state(frame.success_states, cur, config.max_success_states_per_frame);
-                add_limited_point(frame.success_points, path, cur, config.max_success_states_per_frame, continuous_active_this_step, impulse_fired_this_step);
-                continue;
-            }
-
-            remaining_dv = std::max(0.0, config.constraints.max_delta_v_m_s - path.delta_v_used_m_s);
-            const auto key = make_phase_grid_key_in_config_frame(problem, cur, path.time_s, remaining_dv, config.grid);
-            auto& cell = result.occupied_cells[key];
-            const bool underpopulated_cell = cell.count <= config.policy.underpopulated_cell_spawn_threshold;
-            const ReachPruningMode2D prune_mode = effective_pruning_mode(config);
-
-            if (prune_mode == ReachPruningMode2D::ContinuousBoundary) {
-                // Brain-Truffle continuous-firing boundary approximation: keep
-                // the expanding frontier of the reachable blob in coarse
-                // phase/heading sectors; prune interior samples. This is only
-                // intended for continuous or mixed continuous-thrust searches.
-                const auto bk = make_boundary_key(problem, config, cur);
-                auto& front = boundary_frontier[bk];
-                const double progress = boundary_progress_m(problem, config, cur, path.time_s);
-                const double thickness = std::max(0.0, config.grid.boundary.boundary_thickness_m);
-                const bool advances_frontier = progress > front.best_progress_m + 1e-9;
-                const bool near_frontier = progress >= front.best_progress_m - thickness;
-                const bool above_min_progress = progress >= config.grid.boundary.min_progress_m;
-
-                if (!above_min_progress || (!advances_frontier && !near_frontier)) {
-                    pruned = true;
-                    cell.pruned_count += 1;
-                    front.pruned_count += 1;
-                    ++frame.boundary_pruned_this_frame;
-                } else {
-                    cell.count += 1;
-                    ++front.kept_count;
-                    ++frame.boundary_kept_this_frame;
-                    const double display_score = -progress;
-                    if (advances_frontier || display_score < cell.best_score) {
-                        front.best_progress_m = std::max(front.best_progress_m, progress);
-                        front.best_path_id = path.id;
-                        cell.best_score = display_score;
-                        cell.best_path_id = path.id;
-                    }
-                }
-            } else {
-                const double cell_score = pruning_score_for_mode(path, config, prune_mode);
-                if (cell.count >= config.grid.max_tracers_per_cell) {
-                    if (prune_mode == ReachPruningMode2D::RawDensity) {
-                        pruned = true;
-                        cell.pruned_count += 1;
-                    } else if (cell_score >= cell.best_score) {
-                        pruned = true;
-                        cell.pruned_count += 1;
-                    } else {
-                        cell.count += 1;
-                        cell.best_score = cell_score;
-                        cell.best_path_id = path.id;
-                    }
-                } else {
-                    cell.count += 1;
-                    if (cell_score < cell.best_score) {
-                        cell.best_score = cell_score;
-                        cell.best_path_id = path.id;
-                    }
-                }
-            }
-
-            if (pruned) {
-                ++frame.pruned_this_frame;
-                path.pruned = true;
-                add_limited_state(frame.pruned_states, cur, config.max_pruned_states_per_frame);
-                add_limited_point(frame.pruned_points, path, cur, config.max_pruned_states_per_frame, continuous_active_this_step, impulse_fired_this_step);
-                if (config.keep_failed_paths && result.pruned_paths.size() < config.max_failed_paths_kept) result.pruned_paths.push_back(path);
-                continue;
-            }
-
-            add_limited_state(frame.live_states, cur, config.max_live_states_per_frame);
-            add_limited_point(frame.live_points, path, cur, config.max_live_states_per_frame, continuous_active_this_step, impulse_fired_this_step);
-            add_limited_path_preview(frame.live_path_previews, path, config.max_live_path_previews_per_frame);
-            next.push_back(tracer);
-
-            // Statistical resampling: clone a promising tracer with a fresh future
-            // control decision. This is the practical replacement for dense 4D
-            // probability transport: tracers explore, sparse phase cells regulate
-            // density, and under-filled/gappy cells spawn descendants.
-            const bool gap_fill_spawn = config.policy.spawn_offspring_to_fill_phase_gaps && underpopulated_cell;
-            const bool random_spawn = u(rng) < config.policy.offspring_probability;
-            if (config.policy.offspring_count > 0 && next.size() < config.grid.max_live_tracers && (gap_fill_spawn || random_spawn)) {
-                auto cell_it = result.occupied_cells.find(key);
-                for (int c = 0; c < config.policy.offspring_count && next.size() < config.grid.max_live_tracers; ++c) {
-                    RuntimeTracer2D child = tracer;
-                    child.path.id = next_id++;
-                    std::normal_distribution<double> turn_noise(0.0, std::max(0.0, config.policy.offspring_direction_sigma_rad));
-                    child.thrust_dir = rotate(raw_spray_direction(problem, config, child.path.final_state, t, rng), turn_noise(rng));
-                    child.hold_remaining_s = 0.0;
-                    child.thrusting = true;
-                    next.push_back(child);
-                    ++frame.total_spawned;
-                    ++frame.offspring_spawned_this_frame;
-                    if (cell_it != result.occupied_cells.end()) cell_it->second.offspring_spawned += 1;
-                }
-            }
-        }
-
-        if (config.should_cancel && config.should_cancel()) {
-            live = std::move(next);
-            last_frame = frame;
-            break;
-        }
-
-        if (next.size() > config.grid.max_live_tracers) {
-            std::nth_element(next.begin(), next.begin() + static_cast<long>(config.grid.max_live_tracers), next.end(), [&](const RuntimeTracer2D& a, const RuntimeTracer2D& b){
-                return compare_paths_by_rank(a.path, b.path, config);
-            });
-            next.resize(config.grid.max_live_tracers);
-        }
-
-        live = std::move(next);
-        frame.active_tracers = live.size();
-        frame.occupied_cells = result.occupied_cells.size();
-        frame.phase_grid_points = make_phase_grid_display_points(result.occupied_cells, config.grid, config.max_phase_grid_points_per_frame);
-        last_frame = frame;
-        const int stride = std::max(1, config.live_callback_stride_steps);
-        if (live_callback && (step % stride == 0 || step == max_steps - 1)) live_callback(frame);
-    }
-
-    // If a ray reached the target near the end of the search but did not get a
-    // full post-arrival window before max_time_s, still keep it if it never hit
-    // a body. The route table will show the shorter post-arrival duration.
-    for (auto& tr : live) {
-        if (tr.target_reached && !tr.success_ranked && !has_event(tr.path, ReachEventKind::Impact)) {
-            tr.path.success = true;
-            tr.path.classification = classify_reach_path(tr.path);
-            tr.path.score = score_path(tr.path, config);
-            result.ranked_paths.push_back(tr.path);
-            tr.success_ranked = true;
-        }
-    }
-
-    for (auto& p : result.ranked_paths) {
-        update_miss_metrics(problem, p, config.constraints.target);
-        p.score = score_path(p, config);
-        p.classification = classify_reach_path(p);
-    }
-    std::sort(result.ranked_paths.begin(), result.ranked_paths.end(), [&](const ReachPath2D& a, const ReachPath2D& b){ return compare_paths_by_rank(a, b, config); });
-    if (result.ranked_paths.size() > config.max_ranked_paths) result.ranked_paths.resize(config.max_ranked_paths);
-    result.final_live_frame = last_frame;
-    result.search_summary = build_search_summary(result, problem);
-    return result;
+    ReachabilityProblem2D q = p;
+    if (!seeds.empty()) q.initial_state = seeds.front().samples.empty() ? seeds.front().final_state : seeds.front().samples.front().state;
+    auto out = run_reachability_search(q, c, callback, cancel);
+    for (auto& x : out.successful_paths) x.refinement_source = "refined x" + std::to_string(factor);
+    for (auto& x : out.near_miss_paths) x.refinement_source = "refined x" + std::to_string(factor);
+    return out;
 }
 
-std::string reach_control_mode_name(ReachControlMode2D mode) {
-    switch (mode) {
-        case ReachControlMode2D::CoastOnly: return "coast-only";
-        case ReachControlMode2D::ImpulsiveSpray: return "random high-thrust finite burns";
-        case ReachControlMode2D::ContinuousThrust: return "full continuous thrust";
-        case ReachControlMode2D::MixedImpulseAndContinuous: return "mixed high-thrust + continuous (hidden)";
+std::vector<ReachPath2D> nearby_paths(const ReachPath2D& reference,
+                                      const std::vector<ReachPath2D>& all,
+                                      double radius,
+                                      std::size_t limit) {
+    std::vector<std::pair<double, const ReachPath2D*>> candidates;
+    for (const auto& p : all) {
+        const double d = norm(p.final_state.r_m - reference.final_state.r_m) / 1e6 +
+                         norm(p.final_state.v_m_s - reference.final_state.v_m_s) / 100.0 +
+                         std::abs(p.time_s - reference.time_s) / 3600.0;
+        if (d <= radius) candidates.push_back({d, &p});
     }
-    return "unknown";
-}
-
-std::string reach_thrust_arc_mode_name(ReachThrustArcMode2D mode) {
-    switch (mode) {
-        case ReachThrustArcMode2D::RandomFiniteArcs: return "random finite arcs";
-        case ReachThrustArcMode2D::LongFiniteArcs: return "long finite arcs";
-        case ReachThrustArcMode2D::FullContinuous: return "full continuous";
-        case ReachThrustArcMode2D::PulseTrain: return "pulse train";
-    }
-    return "unknown";
-}
-
-std::string reach_orbital_energy_burn_mode_name(ReachOrbitalEnergyBurnMode2D mode) {
-    switch (mode) {
-        case ReachOrbitalEnergyBurnMode2D::None: return "random timing / no orbital-energy gate";
-        case ReachOrbitalEnergyBurnMode2D::OrbitalEnergyBiased: return "orbital-energy biased timing";
-        case ReachOrbitalEnergyBurnMode2D::OrbitalEnergyOnly: return "orbital-energy windows only";
-    }
-    return "unknown";
-}
-
-std::string reach_pruning_mode_name(ReachPruningMode2D mode) {
-    switch (mode) {
-        case ReachPruningMode2D::RawDensity: return "raw 4D density";
-        case ReachPruningMode2D::ResourceDominance: return "resource dominance";
-        case ReachPruningMode2D::ContinuousBoundary: return "continuous boundary tracing";
-        case ReachPruningMode2D::PriorityAwareAuto: return "priority-aware auto";
-        case ReachPruningMode2D::MissionScore: return "mission-score pruning";
-    }
-    return "unknown";
-}
-
-std::string reach_phase_grid_frame_mode_name(ReachPhaseGridFrameMode2D mode) {
-    switch (mode) {
-        case ReachPhaseGridFrameMode2D::Inertial: return "inertial";
-        case ReachPhaseGridFrameMode2D::BodyRelativeInertial: return "body-relative inertial";
-        case ReachPhaseGridFrameMode2D::BodyPairRotating: return "body-pair rotating";
-    }
-    return "unknown";
-}
-
-std::string reach_initial_set_mode_name(ReachInitialSetMode2D mode) {
-    switch (mode) {
-        case ReachInitialSetMode2D::CurrentStateCloud: return "current-state cloud";
-        case ReachInitialSetMode2D::OrbitEverywhere: return "orbit everywhere";
-        case ReachInitialSetMode2D::OrbitEverywhereWithVelocitySpread: return "orbit everywhere + velocity spread";
-        case ReachInitialSetMode2D::DeltaVRingsFromCurrentState: return "delta-v rings from current state";
-    }
-    return "unknown";
-}
-
-std::string reach_search_focus_name(ReachSearchFocus2D mode) {
-    switch (mode) {
-        case ReachSearchFocus2D::BroadDiscovery: return "broad discovery";
-        case ReachSearchFocus2D::RequireFlybyOnly: return "flyby-required only";
-        case ReachSearchFocus2D::BallisticCaptureOnly: return "ballistic/weak-capture only";
-        case ReachSearchFocus2D::GatewayManifoldOnly: return "gateway/manifold-seeded only";
-        case ReachSearchFocus2D::LambertSeeded: return "Lambert-like seeded";
-        case ReachSearchFocus2D::ExploreNearbySelectedRoute: return "explore nearby selected route";
-    }
-    return "unknown";
-}
-
-std::string reach_rank_metric_name(ReachRankMetric2D metric) {
-    switch (metric) {
-        case ReachRankMetric2D::MissDistance: return "miss distance";
-        case ReachRankMetric2D::ArrivalRelativeSpeed: return "arrival relative speed";
-        case ReachRankMetric2D::DeltaVUsed: return "delta-v used";
-        case ReachRankMetric2D::PropellantUsed: return "propellant used";
-        case ReachRankMetric2D::TimeOfFlight: return "time of flight";
-        case ReachRankMetric2D::BurnCount: return "burn count";
-        case ReachRankMetric2D::FlybyCount: return "flyby count";
-        case ReachRankMetric2D::CloseApproachCount: return "close approach count";
-        case ReachRankMetric2D::TemporaryCaptureCount: return "temporary capture count";
-        case ReachRankMetric2D::GatewayRegionCount: return "gateway region count";
-    }
-    return "unknown";
-}
-
-ReachRouteRefinement2D make_refinement_from_path(const ReachPath2D& path, double position_sigma_m, double velocity_sigma_m_s) {
-    ReachRouteRefinement2D r;
-    r.enabled = true;
-    r.initial_position_sigma_m = position_sigma_m;
-    r.initial_velocity_sigma_m_s = velocity_sigma_m_s;
-    r.seed_initial_state = path.samples.empty() ? path.final_state : path.samples.front().state;
-    r.maneuvers.reserve(path.maneuvers.size());
-    for (const auto& m : path.maneuvers) {
-        r.maneuvers.push_back({m.time_s, m.delta_v_m_s, m.magnitude_m_s});
-    }
-    return r;
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<ReachPath2D> out;
+    for (std::size_t i = 0; i < std::min(limit, candidates.size()); ++i) out.push_back(*candidates[i].second);
+    return out;
 }
 
 std::string reach_event_kind_name(ReachEventKind kind) {
     switch (kind) {
-        case ReachEventKind::Burn: return "Burn";
-        case ReachEventKind::WaypointHit: return "WaypointHit";
-        case ReachEventKind::TargetHit: return "TargetHit";
-        case ReachEventKind::CloseApproach: return "CloseApproach";
-        case ReachEventKind::Flyby: return "Flyby";
-        case ReachEventKind::GatewayRegion: return "GatewayRegion";
-        case ReachEventKind::TemporaryCapture: return "TemporaryCapture";
-        case ReachEventKind::Impact: return "Impact";
-        case ReachEventKind::FuelDepleted: return "FuelDepleted";
-        case ReachEventKind::ConstraintViolation: return "ConstraintViolation";
+        case ReachEventKind::Burn: return "burn";
+        case ReachEventKind::Periapsis: return "periapsis";
+        case ReachEventKind::Apoapsis: return "apoapsis";
+        case ReachEventKind::TargetHit: return "target";
+        case ReachEventKind::CloseApproach: return "approach";
+        case ReachEventKind::Impact: return "impact";
+        case ReachEventKind::FuelDepleted: return "fuel";
+        case ReachEventKind::ConstraintViolation: return "constraint";
+        case ReachEventKind::Spawn: return "spawn";
+        case ReachEventKind::Pruned: return "pruned";
     }
-    return "Unknown";
+    return "event";
 }
 
-std::string classify_reach_path(const ReachPath2D& path) {
-    if (has_event(path, ReachEventKind::Impact)) return "impact / rejected";
-    if (has_event(path, ReachEventKind::TemporaryCapture)) return "ballistic/weak-capture-like candidate";
-    if (has_event(path, ReachEventKind::GatewayRegion)) return "gateway/manifold-like candidate";
-    if (has_event(path, ReachEventKind::Flyby)) return "flyby-assisted candidate";
-    if (path.maneuvers.size() >= 3 && path.time_s > 7.0 * 86400.0) return "bi-elliptic / high-apogee multi-burn candidate";
-    if (path.maneuvers.size() == 2 && path.time_s > 4.0 * 86400.0) return "Hohmann / two-burn transfer candidate";
-    if (path.maneuvers.size() <= 2) return "direct transfer candidate";
-    return "multi-burn reachability candidate";
-}
-
-double total_specific_potential(const State2D& state, double time_s, const ReachabilityProblem2D& problem) {
-    return gravitational_potential_specific(problem.bodies, state.r_m, time_s);
-}
-
-double local_specific_orbital_energy_at_time(const State2D& state, double time_s, const ReachabilityProblem2D& problem, int reference_body_index) {
-    if (reference_body_index >= 0 && reference_body_index < static_cast<int>(problem.bodies.size())) {
-        const auto& b = problem.bodies[reference_body_index];
-        const Vec2 rel_r = state.r_m - body_position_at(b, time_s);
-        const Vec2 rel_v = state.v_m_s - body_velocity_at(b, time_s);
-        return 0.5 * norm2(rel_v) - b.mu_m3_s2 / std::max(1.0, norm(rel_r));
-    }
-    return 0.5 * norm2(state.v_m_s) + total_specific_potential(state, time_s, problem);
-}
-
-ReachDiagnosticPoint2D compute_reach_diagnostic_point(const State2D& state, double time_s, const ReachabilityProblem2D& problem, int reference_body_index) {
-    ReachDiagnosticPoint2D d;
-    d.time_s = time_s;
-    Vec2 rel_r = state.r_m;
-    Vec2 rel_v = state.v_m_s;
-    if (reference_body_index >= 0 && reference_body_index < static_cast<int>(problem.bodies.size())) {
-        const auto& b = problem.bodies[reference_body_index];
-        rel_r = state.r_m - body_position_at(b, time_s);
-        rel_v = state.v_m_s - body_velocity_at(b, time_s);
-    }
-    const Vec2 radial = safe_unit(rel_r);
-    d.radius_m = norm(rel_r);
-    d.speed_m_s = norm(rel_v);
-    d.radial_velocity_m_s = dot(rel_v, radial);
-    d.potential_J_kg = (reference_body_index >= 0 && reference_body_index < static_cast<int>(problem.bodies.size()))
-        ? -problem.bodies[reference_body_index].mu_m3_s2 / std::max(1.0, d.radius_m)
-        : total_specific_potential(state, time_s, problem);
-    d.specific_energy_J_kg = local_specific_orbital_energy_at_time(state, time_s, problem, reference_body_index);
-    d.x_m = rel_r.x; d.y_m = rel_r.y; d.vx_m_s = rel_v.x; d.vy_m_s = rel_v.y;
-    return d;
-}
-
-std::vector<ReachDiagnosticPoint2D> compute_reach_diagnostics(const ReachPath2D& path, const ReachabilityProblem2D& problem, int reference_body_index) {
-    std::vector<ReachDiagnosticPoint2D> out;
-    out.reserve(path.samples.size());
-    for (const auto& s : path.samples) out.push_back(compute_reach_diagnostic_point(s.state, s.time_s, problem, reference_body_index));
-    if (out.empty()) out.push_back(compute_reach_diagnostic_point(path.final_state, path.time_s, problem, reference_body_index));
-    return out;
-}
-
-double local_two_body_energy(const State2D& spacecraft, const ReachBody2D& body) {
-    const Vec2 r = spacecraft.r_m - body.state.r_m;
-    const Vec2 v = spacecraft.v_m_s - body.state.v_m_s;
-    return 0.5 * norm2(v) - body.mu_m3_s2 / std::max(1.0, norm(r));
-}
-
-int strongest_reach_body_index(const std::vector<ReachBody2D>& bodies, const Vec2& position_m) {
-    return strongest_reach_body_index_at_time(bodies, position_m, 0.0);
+std::string classify_reach_path(const ReachPath2D& p) {
+    if (p.success) return p.maneuvers.empty() ? "ballistic success" : (p.maneuvers.size() == 1 ? "single-burn success" : "multi-burn success");
+    if (p.energy_locked) return "energy-locked";
+    if (p.pruned) return "pruned";
+    if (p.miss_distance_m < 1e7) return "near miss";
+    return "exploratory";
 }
 
 } // namespace astrodyn

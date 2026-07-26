@@ -41,11 +41,10 @@ int Universe::addObject(std::unique_ptr<SpaceObject> obj, bool placeRelativeToSe
     if (placeRelativeToSelected) {
         int anchorIndex = selectedIndex_;
 
-        // Only use the selected object as an orbit anchor if it is actually a
-        // gravity source. Previously a newly spawned SpaceCraft/TestParticle
-        // could become the anchor for the next one, giving the new craft a
-        // zero-mu circular-orbit velocity and making it fall into Earth shortly
-        // after spawn.
+        // Only use the selected object as an orbit anchor when it is a real
+        // gravity source. A selected spacecraft/test particle has zero mu and
+        // would otherwise give the next spawned craft an invalid circular-orbit
+        // velocity, causing it to fall into the primary shortly after spawn.
         if (anchorIndex < 0 || anchorIndex >= static_cast<int>(objects_.size()) ||
             !objects_[anchorIndex]->isGravityEnabled() ||
             objects_[anchorIndex]->gravitationalParameter() <= 0.0) {
@@ -291,10 +290,9 @@ void Universe::pushAllTrails() {
 }
 
 void Universe::propagate(double dt_s, PropagationMethod method) {
-    // GUI dt is a display/speed knob, not permission to take unstable orbital
-    // integration leaps. Large dt values can otherwise eject LEO spacecraft or
-    // step them through a planet even with Velocity Verlet. Substep internally
-    // and push only one trail point for the user-visible step.
+    // The GUI timestep is also a playback-speed control. Keep large visible
+    // steps stable by substepping internally, while recording only one trail
+    // point for the user-visible step.
     constexpr double MAX_INTERNAL_DT_S = 120.0;
     const double sign = dt_s < 0.0 ? -1.0 : 1.0;
     const double abs_dt = std::abs(dt_s);
@@ -317,7 +315,6 @@ void Universe::propagate(double dt_s, PropagationMethod method) {
         time_s_ += h;
         if (objects_.empty()) break;
     }
-
     pushAllTrails();
 }
 
@@ -720,6 +717,10 @@ double Universe::timeS() const {
 
 void Universe::resetTime() {
     time_s_ = 0.0;
+}
+
+void Universe::setTimeS(double time_s) {
+    time_s_ = std::max(0.0, time_s);
 }
 
 } // namespace astrodyn

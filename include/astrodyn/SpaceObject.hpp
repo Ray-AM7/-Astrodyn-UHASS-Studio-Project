@@ -67,6 +67,9 @@ public:
     bool isTrailEnabled() const;
     void setTrailEnabled(bool enabled);
 
+    bool isVisible() const;
+    void setVisible(bool visible);
+
     float drawRadiusPx() const;
     void setDrawRadiusPx(float r);
 
@@ -76,6 +79,7 @@ public:
     void setColor(int r, int g, int b);
 
     const std::vector<Vec2>& trail() const;
+    void setTrail(const std::vector<Vec2>& trail_m);
     void clearTrail();
     void pushTrailPoint();
 
@@ -126,6 +130,7 @@ protected:
     bool affectedByGravity_ = true;
     bool collisionEnabled_ = true;
     bool trailEnabled_ = true;
+    bool visible_ = true;
 
     int originBodyIndex_ = -1;
     int targetBodyIndex_ = -1;

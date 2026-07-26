@@ -1,373 +1,104 @@
-# Astrodyn Sim
+# Astrodyn — Adaptive Reachability Sandbox
 
-Astrodyn Sim is an interactive 2D astrodynamics sandbox for building, visualizing, and experimenting with orbital systems. The current Phase 1 version focuses on a clean object-oriented simulation framework, live visualization, editable objects, preset orbital systems, and basic spacecraft/test-particle maneuver controls.
+Astrodyn is a Qt/C++ orbital sandbox with a redesigned reachability engine for coarse route-family discovery followed by selective refinement.
 
-The long-term goal is to grow this into a trajectory-design and orbital maneuvering tool with finite-burn planning, intercept/repositioning simulations, reachability/probability tracing, Monte Carlo studies, and eventually GNC-style modules.
+## Current architecture
 
-## Current Features
-
-* Interactive 2D simulation viewport using SFML
-* Dear ImGui interface for buttons, fields, object editing, and simulation controls
-* Mouse-based navigation
-
-  * Scroll wheel zoom
-  * Right-click drag pan
-  * Left-click object/label selection
-* Starfield background for visual navigation
-* Barycenter origin marker
-* Labels that remain visible even when objects are too small to see at true scale
-* True-size rendering option for physical body radii
-* Editable object properties through GUI fields
-* Preset loading
-
-  * Blank sandbox
-  * Earth-Moon system
-  * Solar System preset
-* Object creation from GUI
-* Circular orbit initialization when creating new objects near a selected body
-* Gravity source toggle per object
-* Affected-by-gravity toggle per object
-* Dynamic/fixed-body toggle
-* Trail rendering
-* Basic collision handling
-
-  * Small objects can merge/stick into much larger bodies
-  * Comparable objects use a simple elastic collision response
-* Universe-level propagation methods
-
-  * Symplectic Euler
-  * Velocity Verlet
-  * RK4
-* Relative kinematics display
-
-  * Velocity relative to barycenter
-  * Velocity relative to strongest gravity source
-  * Tangential velocity vector and tangential speed
-  * Spacecraft velocity relative to origin and target bodies
-* Basic maneuver controls for spacecraft and test particles
-
-  * Impulsive prograde/retrograde burns
-  * Continuous prograde burn toggle
-  * Editable burn acceleration
-
-## Object Model
-
-Every object in the simulation inherits from the abstract `SpaceObject` base class.
-
-Current object hierarchy:
-
-```text
-SpaceObject
-├── LargeBody
-├── SmallBody
-├── SpaceCraft
-└── TestParticle
-```
-
-### SpaceObject
-
-Base properties include:
-
-* Position vector
-* Velocity vector
-* Momentum vector
-* Spin angular momentum placeholder
-* Orbital angular momentum calculation
-* Gravity enabled toggle
-* Affected-by-gravity toggle
-* Dynamic/fixed toggle
-* Collision toggle
-* Trail toggle
-* Origin body index
-* Target body index
-* Continuous burn settings
-
-### LargeBody
-
-Used for planets, stars, and moons.
-
-Additional properties:
-
-* Mass
-* Radius
-* Atmosphere radius
-* Atmosphere density
-* Average temperature
-
-### SmallBody
-
-Used for asteroids, comets, and small natural bodies.
-
-Additional properties:
-
-* Mass
-* Density
-* Ice content
-* Average temperature
-
-### SpaceCraft
-
-Used for spacecraft and controlled vehicles.
-
-Additional properties:
-
-* Mass
-* Battery/charge fraction
-* Fuel
-* Engine impulse
-* Thrust
-* Drag coefficient
-* Sun vector placeholder
-* Earth vector placeholder
-* Star vector placeholder
-* Origin body
-* Target body
-
-### TestParticle
-
-Used for future Monte Carlo and statistical tracing workflows.
-
-Additional properties:
-
-* Particle area
-* Area density
-* Shape ID
-* Monte Carlo / Statistical Tracing mode toggle
-
-## Presets
-
-### Blank Sandbox
-
-Starts with an empty universe.
-
-### Earth-Moon System
-
-Loads:
-
-* Earth
-* Moon
-* A spacecraft in low Earth orbit
-
-The Earth is fixed at the initial origin, and the Moon is initialized at an approximate real Earth-Moon orbital distance.
-
-### Solar System
-
-Loads:
-
-* Sun
-* Mercury
-* Venus
-* Earth
-* Moon
-* Mars
-* Phobos
-* Deimos
-* Ceres
-* Jupiter
-* Saturn
-* Uranus
-* Neptune
-
-The Solar System preset uses approximate real masses, radii, semi-major axes, and eccentricities. Angular positions are not date-accurate yet. This is a simplified 2D orbital sandbox, not a full ephemeris model.
-
-## Controls
-
-Most controls are available through the Dear ImGui interface.
-
-Mouse controls:
-
-```text
-Left click        Select object or label
-Right click drag  Pan camera
-Scroll wheel      Zoom around cursor
-```
-
-Keyboard controls currently kept for maneuver testing:
-
-```text
-Space  Pause/play
-B      Prograde impulsive burn on selected spacecraft/test particle
-N      Retrograde impulsive burn on selected spacecraft/test particle
-T      Toggle continuous burn on selected spacecraft/test particle
-```
-
-## Build Instructions
-
-### Dependencies
-
-Install required build tools and SFML:
-
-```bash
-sudo apt update
-sudo apt install -y build-essential cmake libsfml-dev
-```
-
-Dear ImGui and ImGui-SFML are vendored in:
-
-```text
-external/imgui
-external/imgui-sfml
-```
-
-Recommended compatible versions:
-
-```text
-imgui      v1.89.9
-imgui-sfml v2.6
-SFML       2.6.1
-```
-
-#
-## Phase 3 reachability update
-
-The reachability engine now follows the Brain-Truffle-style compromise more closely: non-stop fuel-limited tracers, raw random/mixed firing, offspring/resampling, and sparse 4D phase-space density pruning. The active 4D grid is `(x, y, vx, vy)` by default; time/fuel bins are optional but disabled in the raw mode so the engine is not just a position-only ray visualizer. See `docs/brain_truffle_style_reachability.md`.
+- **Sandbox mode** preserves the interactive body, propagation, burn, and playback controls.
+- **Reachability mode** uses the same visualization and switches only the control panel.
+- **Discrete-burn search** adaptively spawns children at decision/encounter opportunities, applies configurable exploration biases, and prunes locally redundant or dominated states.
+- **Continuous-thrust boundary mode** is separated from discrete firing and supports an aggressively sparse front approximation.
+- **Regional resolution** provides different timestep, phase-cell, and control resolution in global, local-body, and encounter regions.
+- **Persistent Trajectory Archive table** supports sorting, multiselect replay, nearby-result lookup, and higher-resolution resampling/refinement. Results remain until explicitly cleared.
+- **Start epoch propagation** advances all reachability bodies and the reference spacecraft to the requested sandbox time before tracers are spawned.
+- **Precompute mode** runs the search first and renders after completion; live visualization is optional.
 
 ## Build
 
 ```bash
-rm -rf build
 cmake -S . -B build
-cmake --build build -j4
-./build/astrodyn_app
-```
-
-## Current Limitations
-
-This is a Phase 1 simulation framework, not a high-fidelity mission analysis tool yet.
-
-Current limitations:
-
-* 2D only
-* Presets are approximate, not date-matched ephemerides
-* No SPICE/JPL Horizons integration yet
-* No atmosphere drag model yet
-* No thrust direction control beyond simple prograde/retrograde behavior
-* No fuel depletion model yet
-* No spacecraft attitude dynamics yet
-* No Monte Carlo or statistical tracing implementation yet
-* No finite-burn trajectory planner yet
-* No GNC, EKF, PID, or LQR modules yet
-
-## Planned Next Steps
-
-Future development goals include:
-
-* Real ephemeris import using SPICE or JPL Horizons
-* 3D vectors and quaternions
-* Finite-burn maneuver simulation
-* Propellant usage and delta-v accounting
-* Intercept/repositioning guidance
-* Monte Carlo uncertainty propagation
-* Statistical tracing and reachability visualization
-* Spacecraft attitude dynamics
-* Sensor models
-* EKF/state estimation
-* PID/LQR control
-* Trajectory tracking
-* Public demo plots and writeup
-
-## Project Direction
-
-Astrodyn Sim is intended to become a practical orbital maneuvering and trajectory sandbox, especially for rapid repositioning, finite-burn vehicle behavior, and propulsion-aware orbital operations. Phase 1 establishes the object model, visual interface, editable simulation state, and basic propagation engine needed for those later features.
-
-## Phase 3 merge: sandbox + reachability + Qt/OpenGL UI
-
-This branch keeps the original Phase 1 SFML/Dear ImGui sandbox and adds the Phase 3 reachability engine plus an optional Qt/OpenGL GUI.
-
-### Build core/examples
-
-```bash
-cmake -S . -B build
-cmake --build build
-./build/phase3_regression
-./build/phase3_low_energy_demo
-./build/phase3_reachability_demo
-```
-
-### Run the original Phase 1 app
-
-If SFML/OpenGL and the vendored ImGui files are available, CMake builds:
-
-```bash
-./build/astrodyn_app
-```
-
-### Run the new Qt/OpenGL app
-
-Install Qt6 development packages first:
-
-```bash
-sudo apt install -y qt6-base-dev libqt6opengl6-dev
-cmake -S . -B build
-cmake --build build
+cmake --build build -j
 ./build/astrodyn_qt
 ```
 
-The Qt app restores the Phase 1 controls in a tabbed dark-mode UI and adds reachability search, live/pruned tracer overlays, ranked route visualization/playback, CR3BP effective-potential overlays, Lagrange points, gateway seed curves, and WSB sampling.
+Qt 6 Widgets is required for the GUI. The core regression target builds without Qt:
 
-See `docs/phase3_merge_notes.md` for details.
+```bash
+./build/phase3_regression
+```
 
-## Reachability engine controls
+## Removed legacy content
 
-The reachability engine now supports four control modes:
+The inactive low-energy UI/module, SFML application target, bundled SFML/ImGui dependencies, and standalone example executables were removed from this refactor.
 
-- `CoastOnly`: passive propagation/debugging.
-- `ImpulsiveSpray`: random/biased impulse kicks with a delta-v budget.
-- `ContinuousThrust`: low-thrust tracer spacecraft with fuel/delta-v limits.
-- `MixedImpulseAndContinuous`: default Brain-Truffle-style route-discovery mode.
+## Reconciled stabilized sandbox fixes
 
-For visible GUI behavior, use `Mixed impulse + continuous` with a nonzero continuous acceleration such as `0.02 m/s^2`. For more realistic electric propulsion, reduce the acceleration and increase the time horizon.
+This version supersedes `checkpoint_playback_stabilized(7)` while retaining its valid sandbox stability fixes: safe spawn anchoring, internal substepping for large GUI timesteps, bounded trail history, and per-run replay snapshots for archived reachability routes. See `docs/reconciliation_checkpoint_v7.md`.
 
-If the GUI is slow, reduce initial tracers, lower max live/pruned points drawn, increase GUI update stride, disable pruned tracer display, or disable orbit trails.
+## Visual and UI follow-up
 
+- Reachability controls are inside a vertically scrollable panel.
+- The canvas uses a QWidget/QPainter implementation rather than an OpenGL widget, avoiding the previous maximize/fullscreen instability.
+- A checkable Follow selected body control continuously centers the camera on the selected object in sandbox and reachability playback.
+- The Earth-Moon preset now includes the Sun and uses heliocentric Earth motion, lunar relative motion, an Earth parking spacecraft, and whole-system barycentric recentering.
+- Continuous-thrust mode exposes continuous acceleration and boundary-direction fields while hiding discrete action-resolution fields.
+- Body, trail, barycenter, tracer, and trajectory styling follows checkpoint playback stabilized v8; no older engine behavior was restored.
 
-### Reachability filters, seeds, and route refinement
+## Shared universe modes
 
-The Qt reachability UI now separates:
+The UI now uses one `Universe` instance for Sandbox, Reachability, and Trajectory Viewer modes. See `docs/single_shared_universe.md`.
 
-- **Search/filter mode**: broad discovery, flyby-only, ballistic/weak-capture-only, gateway/manifold-seeded-only, Lambert-like seeded, and explore-nearby-selected-route.
-- **Seed/guide toggles**: Oberth, flyby aimpoint, gateway, weak-capture, and Lambert-like route seeding.
-- **Ranking priorities**: ordered modular criteria such as miss distance, arrival speed, delta-v/fuel, time, burn count, flyby count, close approaches, temporary capture count, and gateway count.
+## Latest reachability corrections
 
-The Oberth seed now uses gravitational potential-well depth plus near-periapsis/closest-approach logic, rather than only rough distance. Target arrival velocity can also be entered relative to a selected reference body. After a search, ranked routes can be played back individually or together, and a selected route can be used as the seed for a narrower “explore nearby” search.
+See `docs/corotating_and_seeding_bugfix.md` for the selectable co-rotating view, corrected full-orbit and selected-state tracer initialization, strict no-child population behavior, complete terminal-route retention, and the unified calculate-first/live setting.
 
+## Global controls and population-policy refactor
 
-## Phase 3 reachability reset
-
-The reachability engine now defaults to a cleaner raw spray model: fuel-limited tracer spacecraft, random impulsive kicks, continuous thrust arcs, offspring/resampling, and sparse phase-space grid pruning. The GUI hides the older Lambert/flyby/gateway/WSB seed modes for now; the only exposed optimization toggle is **Oberth-aware firing**, which concentrates stronger velocity-aligned firings near high-speed potential-well bottoms.
-
-The Qt reachability menu is divided into Starting set, Target/constraints, Raw grid/spray propulsion, Optimization, Route ranking, and Live visualization/performance. Use **sample along selected source orbit** for LEO searches so large tracer counts are distributed around the orbit instead of being pruned as duplicate phase-space points.
-
-See `docs/reachability_raw_spray_reset.md` for details.
-
-## Phase-space diagnostics update
-
-The Qt UI now includes a Phase / Diagnostics view and a dockable Diagnostics Controls panel. After running a reachability search, select a ranked route or live tracer preview to view potential/specific energy over time, x-vx phase-space slice, r-vr radial phase slice, and velocity-vs-radius plots. Live sparse 4D grid cells are shown as 2D projections in the phase plots.
-
-## Phase-space diagnostics update
-
-The Qt UI now includes a Phase / Diagnostics view plus dockable Reachability Controls and Diagnostics Controls panels. After running a reachability search, select a ranked route or live tracer preview to view potential/specific energy over time, x-vx phase-space slice, r-vr radial phase slice, and velocity-vs-radius plots. Live sparse 4D grid cells are shown as 2D projections in the phase plots.
-
-## Phase 3 update: reachability pruning modes
-
-The reachability engine now separates tracer propulsion, while-running pruning, and final route ranking.
-
-New pruning modes:
-
-- **Raw 4D density limiter**: default Brain-Truffle-style sparse phase-space pruning over `x,y,vx,vy`.
-- **Resource dominance**: same 4D cell keeps tracers with more remaining maneuver authority.
-- **Continuous boundary tracing**: sparse approximation of the continuous-thrust fastest-time boundary experiment.
-- **Mission-score pruning**: old target-oriented pruning behavior.
-
-See `docs/reachability_pruning_modes.md` for the distinction between continuous boundary tracing, random non-continuous spray, and final route ranking.
+The latest build adds the shared bottom control hub, one authoritative global epoch across all modes, independent toggles for every pruning/termination mechanism, event-initiated continuous thrust, direction/acceleration policy controls, minimum discrete burn magnitude rounding, and separate pruned-versus-terminated run counts. See `docs/global_time_and_controls_refactor.md`.
+- **Trajectory Archive UI fixes** use true numeric sorting, viewer-only selected tracer labels, body-relative colored replay paths, and a compact fixed-height bottom control hub.
 
 
-## Phase 3 modular reachability update
+## Calculate-first and target-success fix
 
-The reachability engine now separates tracer control, while-running pruning, and final route ranking. Continuous thrust can be configured as random finite arcs, long finite arcs, full continuous thrust, or pulse trains, so the same raw spray engine can produce impulse-like, finite-burn-like, and continuous-burn-like route families. Pruning can also run in inertial, body-relative, or body-pair rotating phase-grid frames. See `docs/reachability_modular_pruning_and_frames.md`.
+Calculate-first runs keep the shared universe visually frozen and do not display live tracer frames. Moving-body target success is detected across each propagation step before later collision events. For a target-body-relative target with zero offset, position tolerance is interpreted as distance above the target body's surface; nonzero offsets remain point-target tolerances.
 
-## Current trajectory-search refactor
+## Delta-v guidance and gravity influence
 
-The former Phase 3 demo/test layer and disconnected low-energy tab have been removed. The reachability implementation now publishes a solver-agnostic `TrajectorySearchSummary2D`: feasible trajectory solutions, explicit constraint margins, objective values, provenance, Pareto status, and grouped trajectory families. The existing tracer/grid code is retained as a temporary internal generator while it is migrated toward event-driven children, multiple search augmenters, and high-fidelity refinement.
+Tracer colors now encode remaining delta-v, continuous prograde/retrograde commands track the local orbital tangent dynamically, seed-cloud variation is configurable, and event-aware proposal timing preserves a non-event fuel reserve without excluding non-Hohmann route families. Gravity from every enabled body remains in the dynamics; configurable acceleration-ratio thresholds only control when local-field-dependent policies activate. See `docs/delta_v_guidance_and_gravity_thresholds.md`.
 
-See `docs/trajectory_search_refactor.md`.
+### Smooth event-approach burn probability and Δv-only colors
+
+Burn timing no longer jumps from the base random probability to a binary event probability. The engine computes continuous 0..1 opportunity measures for periapsis, apoapsis, significant gravity-well encounters, and predicted moving-target windows. The event contribution is converted to a timestep-normalized hazard over the configured event-window duration, so proposal likelihood rises smoothly as the event approaches, peaks at the event, and falls afterward without becoming dependent on the integrator step size.
+
+Tracer and archived-trajectory colors now encode only remaining maneuver budget: white, yellow, orange, red, pink, then purple as remaining Δv decreases. Impulsive flashes, burn rings, and continuous-thrust cyan overlays are intentionally omitted.
+
+
+## Additive smooth event probability and compact Reachability UI
+
+The burn-proposal process now uses an additive continuous-time hazard. The user-selected base random chance per local orbit is always active. Periapsis, apoapsis, encounter, and moving-target ramps can only add a non-negative event hazard above that floor; moving away from an event returns the proposal rate to the base setting rather than to zero. The step probability is calculated as `1 - exp(-(lambda_base + lambda_event) * dt)`, which keeps the behavior stable when the propagation timestep changes.
+
+The Guidance tab exposes the normal event boost directly. An expandable **Advanced smooth-ramp options** panel provides ramp width, sharpness, approach-side width, post-event width, and per-event weights. The strict apsis window remains separate because it controls when event maneuvers may spend through the non-event fuel reserve; it is not the probability ramp itself.
+
+The Reachability controls are split into Setup, Propulsion, Guidance, Pruning, and Run tabs. Conditional controls are hidden when they do not apply: selected-state versus full-orbit variations, target/reference object selectors, velocity tolerance, discrete versus continuous propulsion fields, acceleration choices, child options, direction choices, event-family settings, density threshold, and continuous-boundary pruning.
+
+
+## Final tracer safety, target-origin, and viewer polish
+
+- Initial selected-state and full-orbit dispersions are pulled back only when
+  their osculating conic would intersect the selected central body. Safe
+  high-energy and escaping initial states remain allowed.
+- The first impulsive or continuous-thrust action is rejected when it would
+  immediately create a body-intersecting osculating conic from a safe bound
+  starting orbit; the coast continuation remains available.
+- Live and replay tracer colors use only the fraction of maneuver delta-v
+  remaining: white, yellow, orange, red, pink, then purple as fuel is spent.
+  Live-frame callbacks now include the total run budget, fixing the prior
+  all-purple display.
+- Tracer markers are rendered as small translucent spray particles rather than
+  large radial-gradient bubbles.
+- Target-body-relative constraints explicitly choose distance from the target
+  center of gravity or distance above its physical surface.
+- Trajectory Archive includes Remove selected from archive, which also unloads
+  deleted replay objects and removes their saved start snapshots.
+- Object-menu rebuilds and replay-object lifecycle operations preserve camera
+  center and meters-per-pixel instead of resetting the view toward the Sun.

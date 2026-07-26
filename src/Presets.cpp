@@ -152,41 +152,24 @@ void loadBlankPreset(Universe& universe) {
 void loadEarthMoonPreset(Universe& universe) {
     loadBlankPreset(universe);
 
-    auto earth = makeLarge(
-        "Earth",
-        5.9722e24,     // kg
-        6371.0e3,      // mean radius, m
-        {0.0, 0.0},
-        {0.0, 0.0},
-        70, 120, 255,
-        18.0f
-    );
+    auto sun = makeLarge("Sun", 1.9885e30, 696340.0e3, {0.0,0.0}, {0.0,0.0}, 255,210,60,20.0f);
+    addPresetObject(universe, std::move(sun));
+    const double muSun = universe.objects()[0]->gravitationalParameter();
 
-    earth->setDynamic(false);
-    earth->setAffectedByGravity(false);
-    earth->setTrailEnabled(false);
-
+    auto earth = makeOrbitingLarge("Earth", 5.9722e24, 6371.0e3, muSun,
+        149.598262e9, 0.0167, 0.0, 70,120,255,18.0f);
     addPresetObject(universe, std::move(earth));
-
-    const SpaceObject& earthRef = *universe.objects()[0];
-
-    auto moon = makeMoonAround(
-        "Moon",
-        earthRef,
-        7.342e22,       // kg
-        1737.4e3,       // m
-        384400.0e3,     // semi-major axis from Earth, m
-        0.0549,
-        0.7,
-        190, 190, 190,
-        6.0f
-    );
-
+    auto moon = makeMoonAround("Moon", *universe.objects()[1], 7.342e22, 1737.4e3,
+        384400.0e3, 0.0549, 0.7, 190,190,190,6.0f);
     addPresetObject(universe, std::move(moon));
+    addPresetObject(universe, makeEarthParkingCraft(*universe.objects()[1]));
 
-    addPresetObject(universe, makeEarthParkingCraft(earthRef));
-
-    universe.selectIndex(0);
+    // Put the entire manually reproducible Sun-Earth-Moon-spacecraft setup in
+    // its system barycentric frame without changing any relative distances.
+    double mt=0.0; Vec2 rb{0,0}, vb{0,0};
+    for(const auto& o:universe.objects()){double m=std::max(0.0,o->massKg());mt+=m;rb+=m*o->position();vb+=m*o->velocity();}
+    if(mt>0){rb=rb/mt;vb=vb/mt;for(auto& o:universe.objects()){o->setPosition(o->position()-rb);o->setVelocity(o->velocity()-vb);}}
+    universe.selectIndex(1);
     universe.spawnDistanceFromSelected_m = 1.0e7;
 }
 
@@ -204,9 +187,9 @@ void loadSolarSystemPreset(Universe& universe) {
         20.0f
     );
 
-    sun->setDynamic(false);
-    sun->setAffectedByGravity(false);
-    sun->setTrailEnabled(false);
+    sun->setDynamic(true);
+    sun->setAffectedByGravity(true);
+    sun->setTrailEnabled(true);
 
     addPresetObject(universe, std::move(sun));
 
@@ -368,6 +351,29 @@ void loadSolarSystemPreset(Universe& universe) {
         160, 150, 140,
         3.0f
     ));
+
+    // Shift the complete preset into its barycentric frame. Distances and
+    // relative velocities remain the real orbital values above, while the Sun
+    // now performs its physically required reflex motion.
+    {
+        double totalMass = 0.0;
+        Vec2 rb{0.0, 0.0};
+        Vec2 vb{0.0, 0.0};
+        for (const auto& obj : universe.objects()) {
+            const double m = std::max(0.0, obj->massKg());
+            totalMass += m;
+            rb += m * obj->position();
+            vb += m * obj->velocity();
+        }
+        if (totalMass > 0.0) {
+            rb = rb / totalMass;
+            vb = vb / totalMass;
+            for (auto& obj : universe.objects()) {
+                obj->setPosition(obj->position() - rb);
+                obj->setVelocity(obj->velocity() - vb);
+            }
+        }
+    }
 
     universe.selectIndex(0);
     universe.spawnDistanceFromSelected_m = 1.0e10;

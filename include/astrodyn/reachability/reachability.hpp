@@ -1,11 +1,10 @@
 #pragma once
 
 #include "astrodyn/Universe.hpp"
-#include "astrodyn/astro.hpp"
 #include "astrodyn/state.hpp"
 #include "astrodyn/vec2.hpp"
-#include "astrodyn/reachability/search_results.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -14,6 +13,16 @@
 
 namespace astrodyn {
 
+enum class ReachSearchMode2D { DiscreteBurns, ContinuousBoundary };
+enum class ReachInitialSpawnMode2D { SelectedState, FullReferenceOrbit };
+enum class ReachBiasMode2D { None, OrbitalEvents, EncounterTarget, Mixed };
+enum class ReachPruneMode2D { None, DensityEvaluation, BoundaryOnly };
+enum class ReachRegionKind2D { Global, Interplanetary, LocalBody, Encounter };
+enum class ReachTargetFrame2D { Inertial, ReferenceBodyRelative, TargetBodyRelative };
+enum class ReachTargetDistanceOrigin2D { CenterOfGravity, BodySurface };
+enum class ReachDirectionMode2D { ProgradeRetrogradeOnly, AnyDirections };
+enum class ReachContinuousDirectionPolicy2D { LockInitialDirection, ChangeOnGravityFieldEntry, Unrestricted };
+
 struct ReachBody2D {
     std::string name;
     double mu_m3_s2 = 0.0;
@@ -21,376 +30,170 @@ struct ReachBody2D {
     State2D state;
     bool fixed = false;
     bool gravity_enabled = true;
-
-    // Optional precomputed ephemeris used by reachability searches so moving
-    // bodies such as the Moon bend tracers at the same place the GUI draws
-    // them. If empty, body_position_at falls back to fixed/linear motion.
-    std::vector<State2D> ephemeris_states;
-    double ephemeris_dt_s = 0.0;
-};
-
-struct ReachWaypoint2D {
-    std::string name = "Waypoint";
-    Vec2 position_m{0.0, 0.0};
-    Vec2 velocity_m_s{0.0, 0.0};
-    double position_tolerance_m = 1.0e6;
-    double velocity_tolerance_m_s = 1.0e9;
-    bool require_velocity = false;
-    bool required = false;
-};
-
-struct ReachFlybyConstraint2D {
-    bool enabled = false;
-    int body_index = -1;
-    double max_radius_m = 50.0e6;
-    double min_altitude_m = 0.0;
+    bool affected_by_gravity = true;
+    bool collision_enabled = true;
 };
 
 struct ReachTargetConstraint2D {
+    // In inertial mode these are absolute. In relative modes they are offsets
+    // from the chosen moving reference body.
     Vec2 position_m{0.0, 0.0};
     Vec2 velocity_m_s{0.0, 0.0};
     double position_tolerance_m = 1.0e6;
     double velocity_tolerance_m_s = 1.0e3;
     bool require_velocity = false;
-
-    // If these are >= 0, GUI-entered target position/velocity are interpreted
-    // relative to the selected reference body's current inertial state. This
-    // lets the user say, for example, "arrive 0 km from the Moon with 50 m/s
-    // Moon-relative velocity" while still propagating in inertial coordinates.
-    int position_reference_body_index = -1;
-    int velocity_reference_body_index = -1;
+    ReachTargetFrame2D frame = ReachTargetFrame2D::Inertial;
+    // For target-body-relative constraints, choose whether position
+    // tolerance is measured from the body center or from its surface.
+    ReachTargetDistanceOrigin2D distance_origin = ReachTargetDistanceOrigin2D::BodySurface;
+    int target_body_index = -1;
+    int reference_body_index = -1;
 };
 
 struct ReachConstraints2D {
     ReachTargetConstraint2D target;
-    std::vector<ReachWaypoint2D> waypoints;
-    ReachFlybyConstraint2D required_flyby;
-    double max_time_s = 3.0 * 86400.0;
-    double max_delta_v_m_s = 3200.0;
+    double max_time_s = 86400.0;
+    double max_delta_v_m_s = 500.0;
     double min_altitude_m = 0.0;
-    double propellant_reserve_kg = 0.0;
-    bool require_temporary_capture = false;
-    int temporary_capture_body_index = -1;
-    int min_capture_revolutions = 1;
-
-    // Once a ray first enters the target window, keep propagating it for this
-    // long before adding it to ranked routes. That makes playback show whether
-    // the approach becomes a flyby, safe pass, capture-like loop, or impact,
-    // instead of stopping visually at the edge of a wide tolerance sphere.
-    double post_target_analysis_time_s = 6.0 * 3600.0;
+    int max_burns = 4;
 };
 
-enum class ReachControlMode2D {
-    CoastOnly,
-    ImpulsiveSpray,
-    ContinuousThrust,
-    MixedImpulseAndContinuous
+struct ReachRegionResolution2D {
+    ReachRegionKind2D kind = ReachRegionKind2D::Global;
+    double position_cell_m = 1.0e6;
+    double velocity_cell_m_s = 200.0;
+    double time_cell_s = 1800.0;
+    double dt_s = 120.0;
+    double burn_angle_step_deg = 30.0;
+    double delta_v_step_m_s = 50.0;
+    double refinement_radius_m = 2.0e7;
 };
 
-// Continuous-thrust packets inside the spray engine. This keeps one general
-// non-continuous/random tracer engine, but lets its thrust episodes range from
-// short finite arcs to long nearly-continuous burns.
-enum class ReachThrustArcMode2D {
-    RandomFiniteArcs,
-    LongFiniteArcs,
-    FullContinuous,
-    PulseTrain // hidden legacy mode; not exposed in the simplified GUI
+struct ReachSpawnPolicy2D {
+    ReachInitialSpawnMode2D initial_mode = ReachInitialSpawnMode2D::SelectedState;
+    std::size_t initial_tracers = 500;
+    // Maximum deterministic seed-cloud offsets. Selected-state mode uses both;
+    // full-orbit mode uses only the full-orbit velocity variation.
+    double selected_position_variation_m = 0.0;
+    double selected_velocity_variation_m_s = 25.0;
+    double full_orbit_velocity_variation_m_s = 25.0;
+    bool enable_children = true;
+    int children_per_spawn = 3;
+    bool spawn_each_delta_v_step = false;
+    bool auto_reduce_local_burn_step = true;
+    double random_spawn_probability = 0.02;
+    // Deferred fields intentionally retained unchanged.
+    double sparse_cell_spawn_threshold = 0.35;
+    double divergence_spawn_ratio = 2.5;
+    double encounter_spawn_radius_multiplier = 25.0;
+    int max_generation = 8;
 };
 
-// How burn timing/direction uses orbital-energy opportunities. This replaces
-// the overloaded "Oberth" checkbox with clearer wording: burns can be fully
-// random, biased toward periapsis/apoapsis/deep-well opportunities, or only
-// allowed at those orbital-energy opportunities.
-enum class ReachOrbitalEnergyBurnMode2D {
-    None,
-    OrbitalEnergyBiased,
-    OrbitalEnergyOnly
+struct ReachControlPolicy2D {
+    ReachSearchMode2D mode = ReachSearchMode2D::DiscreteBurns;
+    ReachBiasMode2D bias_mode = ReachBiasMode2D::Mixed;
+    double heuristic_fraction = 0.65;
+    double coast_fraction = 0.20;
+    double burn_attempt_probability = 0.03;
+    double periapsis_probability_multiplier = 1.0;
+    double apoapsis_probability_multiplier = 0.9;
+    double encounter_probability_multiplier = 0.8;
+    double target_window_probability_multiplier = 0.8;
+    // Base chance is interpreted as a probability per local reference orbit,
+    // then converted to the current propagation step. Event windows use the
+    // guidance strength directly, preventing timestep-dependent early fuel use.
+    // Base randomness is always retained. Event proximity only adds a
+    // non-negative hazard above the base proposal process.
+    double event_guidance_strength = 0.65;
+    // Strict event window used for reserve-spending eligibility.
+    double orbital_event_window_fraction = 0.04;
+    // Smooth probability-ramp controls. Width is a fraction of the radial
+    // periapsis-to-apoapsis span; before/after multipliers allow the approach
+    // side to be broader than the already-passed side.
+    double event_ramp_width_fraction = 0.30;
+    double event_ramp_sharpness = 2.5;
+    double event_ramp_before_multiplier = 1.0;
+    double event_ramp_after_multiplier = 0.55;
+    double target_window_horizon_s = 21600.0;
+    double target_window_distance_multiplier = 5.0;
+    double burn_cooldown_s = 300.0;
+    // Outside a recognized event window, random exploration preserves this
+    // fraction of the original budget and caps each burn to this fraction.
+    double non_event_delta_v_reserve_fraction = 0.50;
+    double non_event_max_burn_fraction = 0.15;
+    // A body's gravity is significant when its acceleration is at least this
+    // fraction of the strongest local acceleration. Switching the active well
+    // additionally requires the challenger/current ratio below.
+    double gravity_significance_ratio = 0.40;
+    double gravity_field_switch_ratio = 1.25;
+    // Direction choices are shared by discrete and continuous propulsion.
+    ReachDirectionMode2D direction_mode = ReachDirectionMode2D::AnyDirections;
+    bool allow_prograde = true;
+    bool allow_retrograde = true;
+    int direction_samples = 16;
+    // Retained for backward compatibility with old scenario code. New code
+    // should use direction_mode.
+    bool prograde_retrograde_only = false;
+    double min_delta_v_per_burn_m_s = 0.0;
+
+    // Continuous thrust is inactive until the event-aware burn proposal fires.
+    bool lock_continuous_acceleration = true;
+    double continuous_thrust_accel_m_s2 = 0.001;
+    double continuous_accel_min_m_s2 = 0.0005;
+    double continuous_accel_max_m_s2 = 0.002;
+    double continuous_accel_step_m_s2 = 0.0005;
+    ReachContinuousDirectionPolicy2D continuous_direction_policy = ReachContinuousDirectionPolicy2D::LockInitialDirection;
+    // Backward-compatible alias; synchronized from direction_samples by the GUI.
+    int continuous_direction_samples = 16;
+    // Deferred fields intentionally retained unchanged.
+    bool allow_variable_throttle = false;
+    int throttle_levels = 3;
 };
 
-// Coordinate frame used before binning a tracer into the sparse phase grid.
-// This is important because "same state" should usually mean same state
-// relative to the mission context, such as relative to Earth, Moon, a target,
-// or the rotating Earth-Moon line.
-enum class ReachPhaseGridFrameMode2D {
-    Inertial,
-    BodyRelativeInertial,
-    BodyPairRotating
-};
-
-struct ReachPhaseGridFrame2D {
-    ReachPhaseGridFrameMode2D mode = ReachPhaseGridFrameMode2D::Inertial;
-    int primary_body_index = -1;
-    int secondary_body_index = -1;
-};
-
-struct ReachLegPhaseFrame2D {
-    std::string name = "leg";
-    double start_time_s = 0.0;
-    double end_time_s = 1.0e300;
-    ReachPhaseGridFrame2D frame;
-};
-
-// Lightweight engine-profile scaffold. Today the spray engine uses equivalent
-// acceleration / delta-v packet values, but this gives the future GNC layer a
-// place to import real thrust curves and select which engines fire.
-struct ReachEngineProfile2D {
-    std::string name = "generic engine";
-    bool enabled = true;
-    double continuous_accel_m_s2 = 0.0;
-    double max_impulse_packet_m_s = 0.0;
-    double isp_s = 0.0;
-    double duty_cycle = 1.0;
-    double min_burn_s = 1.0;
-    double max_burn_s = 3600.0;
-};
-
-// How live tracers are culled while the search is still running.
-// This is intentionally separate from final route ranking. Final ranking sorts
-// successful paths after the fact; pruning changes which paths survive long
-// enough to become candidates.
-enum class ReachPruningMode2D {
-    // Brain-Truffle-style raw sparse-grid limiter: keep up to N tracers per
-    // 4D phase-space cell, without target-score bias. This is the default for
-    // non-continuous/random spray exploration.
-    RawDensity,
-
-    // If two tracers are dynamically similar, prefer the one with more future
-    // maneuver authority left, then less elapsed time.
-    ResourceDominance,
-
-    // Approximate the continuous-firing boundary-tracing experiment from the
-    // video: keep the expanding frontier of a continuous-thrust reachable blob
-    // and prune interior samples in coarse sectors. This is a practical sparse
-    // boundary approximation, not dense PDE probability transport.
-    ContinuousBoundary,
-
-    // Let the user's top final-ranking priority choose the pruning behavior.
-    // If time/speed is the top priority and continuous thrust is available,
-    // this automatically uses boundary tracing. Otherwise it falls back to
-    // density/resource-style pruning so ranking remains post-search.
-    PriorityAwareAuto,
-
-    // Old mission-search behavior: target-oriented score while pruning. Useful
-    // for fast route finding, but too biased for raw reachability discovery.
-    MissionScore
-};
-
-// How the initial tracer cloud is generated. Brain Truffle uses different
-// launch sets depending on the question: sometimes one current spacecraft,
-// sometimes a low orbit "everywhere at once", and sometimes rings of launch
-// energy/fire strength. These modes let the GUI expose that explicitly.
-enum class ReachInitialSetMode2D {
-    CurrentStateCloud,
-    OrbitEverywhere,
-    OrbitEverywhereWithVelocitySpread,
-    DeltaVRingsFromCurrentState
-};
-
-// What the search is trying to find. These are hard filters/seed modes,
-// separate from soft physics biases.
-enum class ReachSearchFocus2D {
-    BroadDiscovery,
-    RequireFlybyOnly,
-    BallisticCaptureOnly,
-    GatewayManifoldOnly,
-    LambertSeeded,
-    ExploreNearbySelectedRoute
-};
-
-// Modular route ranking. The order of criteria in rank_criteria is the
-// user's priority order; more can be added later without changing the engine.
-enum class ReachRankMetric2D {
-    MissDistance,
-    ArrivalRelativeSpeed,
-    DeltaVUsed,
-    PropellantUsed,
-    TimeOfFlight,
-    BurnCount,
-    FlybyCount,
-    CloseApproachCount,
-    TemporaryCaptureCount,
-    GatewayRegionCount
-};
-
-struct ReachRankCriterion2D {
-    ReachRankMetric2D metric = ReachRankMetric2D::MissDistance;
-    bool ascending = true;
-    double weight = 1.0;
-};
-
-struct ReachRouteSeedManeuver2D {
-    double time_s = 0.0;
-    Vec2 delta_v_m_s{0.0, 0.0};
-    double magnitude_m_s = 0.0;
-};
-
-struct ReachRouteRefinement2D {
-    bool enabled = false;
-    State2D seed_initial_state;
-    std::vector<ReachRouteSeedManeuver2D> maneuvers;
-    double initial_position_sigma_m = 50.0e3;
-    double initial_velocity_sigma_m_s = 5.0;
-    double maneuver_time_sigma_s = 900.0;
-    double maneuver_magnitude_sigma_fraction = 0.15;
-    double maneuver_direction_sigma_rad = 0.08;
-    double extra_random_burn_probability_scale = 0.35;
-};
-
-struct ReachSprayPolicy2D {
-    unsigned seed = 42;
-
-    // Raw Brain-Truffle-style tracer control. CoastOnly is only for debugging;
-    // the actual reachability sandbox should use impulsive, continuous, or mixed
-    // fuel-limited spacecraft tracers.
-    ReachControlMode2D control_mode = ReachControlMode2D::MixedImpulseAndContinuous;
-
-    // Initial sampling. Brain Truffle often visualizes many spacecraft "on an
-    // orbit everywhere at once" rather than 60k exact duplicates at one phase.
-    // The default is therefore orbit-wide; CurrentStateCloud is available when
-    // you want a strict local launch cloud from the selected spacecraft state.
-    ReachInitialSetMode2D initial_set_mode = ReachInitialSetMode2D::CurrentStateCloud;
-    bool sample_along_source_orbit = false; // legacy alias; false forces CurrentStateCloud unless refinement is active
-    double initial_position_noise_m = 5.0e3;
-    double initial_velocity_noise_m_s = 5.0;
-    double initial_phase_velocity_spread_m_s = 35.0;
-    int launch_delta_v_ring_count = 6;
-    double launch_delta_v_ring_max_m_s = 1200.0;
-
-    // Random high-impulse firings. Despite the legacy "impulse" name, these
-    // are now modeled as finite high-thrust burn arcs by default instead of
-    // instantaneous velocity teleports. Each arc has a random duration and is
-    // limited by the total delta-v budget.
-    double burn_probability_per_step = 0.08;
-    double max_impulse_m_s = 450.0;
-    double high_impulse_accel_m_s2 = 8.0;
-    double high_impulse_min_burn_s = 15.0;
-    double high_impulse_max_burn_s = 420.0;
-    bool random_burns = true;
-
-    // Continuous random thrusting. This is acceleration-based so each tracer can
-    // behave like a low-thrust spacecraft without allocating a full vehicle model.
-    double thrust_probability_per_step = 0.70;
-    double continuous_thrust_accel_m_s2 = 0.003;
-    double thrust_direction_hold_s = 1800.0;
-    double thrust_coast_probability = 0.18;
-    ReachThrustArcMode2D thrust_arc_mode = ReachThrustArcMode2D::RandomFiniteArcs;
-    double long_arc_min_s = 3600.0;
-    double long_arc_max_s = 21600.0;
-    double full_continuous_retarget_s = 7200.0;
-    std::vector<ReachEngineProfile2D> engine_profiles;
-
-    // If false, initial rays inherit the reference orbit velocity exactly.
-    // This is useful for ballistic checks: the only separation then comes from
-    // position perturbations and gravity, not hidden velocity kicks.
-    bool apply_initial_velocity_perturbations = true;
-
-    // Orbital-energy burn timing. This covers the useful "Oberth" intuition but
-    // labels it more honestly: periapsis/deep-well prograde/retrograde burns are
-    // energy-efficient, while apoapsis prograde/retrograde burns are useful for
-    // changing periapsis / recircularizing / reshaping the ellipse.
-    ReachOrbitalEnergyBurnMode2D orbital_energy_burn_mode = ReachOrbitalEnergyBurnMode2D::OrbitalEnergyBiased;
-
-    // Default to prograde/retrograde-only so ray families include realistic
-    // orbit-energy-changing burns. If disabled, directions are random-ish and a
-    // particular prograde/retrograde route family may simply not be sampled.
-    bool prograde_retrograde_only = true;
-
-    // Legacy alias kept so old examples still compile. The engine maps true to
-    // OrbitalEnergyBiased unless orbital_energy_burn_mode is set explicitly.
-    bool oberth_biased_burns = true;
-
-    // Brain-Truffle-style statistical tracer behavior. Offspring are not free
-    // state jumps; they clone a live tracer and diversify future controls. The
-    // phase-space grid is then used to prune density.
-    bool spawn_offspring_to_fill_phase_gaps = false;
-    int underpopulated_cell_spawn_threshold = 1;
-    double offspring_direction_sigma_rad = 0.45;
-
-    // Optional over-optimistic exploration margin: Brain Truffle mentions
-    // cheaply over-expanding the blob during first inspiration, then refining
-    // candidates later. Keep this 1.0 for strict budgets; >1.0 explores a
-    // superset but still reports actual Δv used.
-    double search_delta_v_budget_multiplier = 1.0;
-
-    // Deprecated/hidden knobs kept for source compatibility with older examples.
-    // They are ignored by the raw spray engine unless re-enabled in a future phase.
-    bool flyby_aimpoint_bias = false;
-    bool cr3bp_gateway_bias = false;
-    bool weak_capture_bias = false;
-    bool lambert_like_seed_bias = false;
-
-    // Statistical branching. Children are copies with new future control choices;
-    // all trajectory changes still come from modeled burns/thrust and consume Δv.
-    double offspring_probability = 0.0;
-    int offspring_count = 0;
-};
-
-struct ReachBoundaryTraceConfig2D {
-    // Boundary sectors are measured around the initial tracer origin. A tracer
-    // is considered part of the current frontier if its outward radial progress
-    // is within boundary_thickness_m of the best progress seen in that sector.
-    int angular_bins = 180;
-    int velocity_angle_bins = 36;
-    double boundary_thickness_m = 1.0e6;
-    double min_progress_m = 0.0;
-    bool use_target_axis_projection = false;
-};
-
-struct ReachGridConfig2D {
-    double cell_x_m = 1.0e6;
-    double cell_y_m = 1.0e6;
-    double cell_vx_m_s = 250.0;
-    double cell_vy_m_s = 250.0;
-    double cell_time_s = 3600.0;
-    double cell_fuel_m_s = 100.0;
-    int max_tracers_per_cell = 100000;
-    std::size_t max_live_tracers = 60000;
-
-    // The core pruning grid is a sparse 4D phase-space grid by default:
-    // (x, y, vx, vy). Time/fuel bins can be re-enabled later for specialized
-    // studies, but the Brain-Truffle motivation is specifically that position
-    // alone is insufficient and dense 4D grids are too expensive.
-    bool include_time_in_density_key = false;
-    bool include_remaining_dv_in_density_key = false;
-
-    ReachPhaseGridFrame2D phase_frame;
-    std::vector<ReachLegPhaseFrame2D> leg_phase_frames;
-
-    ReachPruningMode2D pruning_mode = ReachPruningMode2D::RawDensity;
-    ReachBoundaryTraceConfig2D boundary;
+struct ReachPruningPolicy2D {
+    // Each removal mechanism is independently controllable. The old mode is
+    // retained only for loading older scenarios.
+    ReachPruneMode2D mode = ReachPruneMode2D::DensityEvaluation;
+    bool enable_density_evaluation = true;
+    bool remove_duplicates = true;
+    bool remove_energy_locked = true;
+    bool remove_boundary_interior = true;
+    bool terminate_on_impact = true;
+    bool terminate_on_target_hit = true;
+    // Number of tracers in one phase-space cell that triggers evaluation.
+    // It is not a survivor cap.
+    int cell_density_threshold = 12;
+    double duplicate_state_fraction = 0.20;
+    double novelty_state_fraction = 0.65;
+    double premature_grace_time_s = 30.0;
+    double recent_burn_grace_time_s = 60.0;
+    // Deferred fields intentionally retained unchanged.
+    double boundary_band_cells = 1.5;
+    double exploration_survivor_fraction = 0.20;
 };
 
 struct ReachabilitySearchConfig2D {
-    std::size_t initial_tracers = 3000;
-    double dt_s = 90.0;
-
-    // Optional cooperative cancellation hook used by the Qt UI Stop/Clear buttons.
-    // Returning true stops the search at the next safe checkpoint and returns the
-    // partial live/result state gathered so far.
-    std::function<bool()> should_cancel;
-    double record_interval_s = 900.0;
-
-    // Performance/visualization throttles. The engine may simulate many more
-    // tracers than it sends to the GUI on each callback.
-    int live_callback_stride_steps = 12;
-    std::size_t max_live_states_per_frame = 3000;
-    std::size_t max_pruned_states_per_frame = 1200;
-    std::size_t max_success_states_per_frame = 500;
-    std::size_t max_phase_grid_points_per_frame = 4000;
-    std::size_t max_live_path_previews_per_frame = 24;
+    unsigned seed = 42;
+    PropagationMethod propagation_method = PropagationMethod::VelocityVerlet;
+    double start_time_s = 0.0;
+    double record_interval_s = 600.0;
+    // One display policy: true calculates first and shows the result afterward;
+    // false streams live frames while the search runs.
+    bool calculate_first = true;
+    int tracer_reference_body_index = -1;
     ReachConstraints2D constraints;
-    ReachSprayPolicy2D policy;
-    ReachGridConfig2D grid;
-    bool keep_failed_paths = true;
-    std::size_t max_failed_paths_kept = 20000;
-    std::size_t max_ranked_paths = 250;
-
-    ReachSearchFocus2D search_focus = ReachSearchFocus2D::BroadDiscovery;
-    std::vector<ReachRankCriterion2D> rank_criteria;
-    ReachRouteRefinement2D refinement;
+    ReachSpawnPolicy2D spawning;
+    ReachControlPolicy2D controls;
+    ReachPruningPolicy2D pruning;
+    std::vector<ReachRegionResolution2D> regions;
+    // Zero means retain every terminal route.
+    std::size_t max_saved_successes = 0;
+    std::size_t max_saved_near_misses = 0;
 };
 
 struct ReachabilityProblem2D {
+    // Absolute epoch represented by bodies and initial_state.
+    double epoch_s = 0.0;
     std::vector<ReachBody2D> bodies;
     State2D initial_state;
     int spacecraft_source_index = -1;
@@ -398,21 +201,9 @@ struct ReachabilityProblem2D {
     double dry_mass_kg = 0.0;
     double propellant_mass_kg = 0.0;
     double isp_s = 230.0;
-    double max_thrust_N = 0.0;
 };
 
-enum class ReachEventKind {
-    Burn,
-    WaypointHit,
-    TargetHit,
-    CloseApproach,
-    Flyby,
-    GatewayRegion,
-    TemporaryCapture,
-    Impact,
-    FuelDepleted,
-    ConstraintViolation
-};
+enum class ReachEventKind { Burn, Periapsis, Apoapsis, TargetHit, CloseApproach, Impact, FuelDepleted, ConstraintViolation, Spawn, Pruned };
 
 struct ReachEvent2D {
     ReachEventKind kind = ReachEventKind::CloseApproach;
@@ -433,202 +224,114 @@ struct ReachManeuver2D {
 struct ReachSample2D {
     double time_s = 0.0;
     State2D state;
+    double remaining_delta_v_m_s = 0.0;
+    bool thrusting = false;
 };
 
 struct ReachPath2D {
     std::uint64_t id = 0;
+    std::uint64_t parent_id = 0;
+    int generation = 0;
+    int cluster_id = -1;
+    int family_id = -1;
+    std::string refinement_source = "coarse";
     std::vector<ReachSample2D> samples;
     std::vector<ReachEvent2D> events;
     std::vector<ReachManeuver2D> maneuvers;
     State2D final_state;
     double time_s = 0.0;
+    double birth_time_s = 0.0;
+    double last_burn_time_s = -1.0e300;
+    double last_proposal_time_s = -1.0e300;
+    double last_periapsis_time_s = -1.0e300;
+    double last_apoapsis_time_s = -1.0e300;
     double delta_v_used_m_s = 0.0;
-    double propellant_used_kg = 0.0;
-    double remaining_propellant_kg = 0.0;
+    double remaining_delta_v_m_s = 0.0;
     double miss_distance_m = 0.0;
     double final_relative_speed_m_s = 0.0;
-    double closest_target_distance_m = 1.0e300;
-    double closest_target_relative_speed_m_s = 1.0e300;
-    double target_hit_time_s = -1.0;
-    double closest_body_altitude_m = 1.0e300;
-    int closest_body_index = -1;
-    int impact_body_index = -1;
-    double impact_altitude_m = 0.0;
-    double score = 0.0;
+    double novelty = 0.0;
+    double previous_radial_speed_m_s = 0.0;
+    int reference_body_index = -1;
+    int active_gravity_field_index = -1;
+    bool radial_speed_initialized = false;
+    bool gap_filler = false;
     bool success = false;
     bool pruned = false;
+    bool energy_locked = false;
+    bool continuous_thrust_path = false;
+    bool continuous_burn_active = false;
+    bool thrusted_last_step = false;
+    double continuous_burn_start_time_s = -1.0e300;
+    double continuous_burn_end_time_s = 1.0e300;
+    Vec2 continuous_thrust_direction{1.0, 0.0};
+    // +1 means continuously prograde, -1 continuously retrograde, and 0
+    // means an inertially stored arbitrary direction.
+    int continuous_orbital_direction_sign = 0;
+    double continuous_thrust_accel_m_s2 = 0.0;
+    int continuous_gravity_field_index = -1;
     std::string classification = "unclassified";
 };
 
 struct PhaseGridCellKey2D {
-    long long ix = 0, iy = 0, ivx = 0, ivy = 0, it = 0, ifuel = 0;
-    bool operator==(const PhaseGridCellKey2D& o) const {
-        return ix == o.ix && iy == o.iy && ivx == o.ivx && ivy == o.ivy && it == o.it && ifuel == o.ifuel;
-    }
+    long long ix=0, iy=0, ivx=0, ivy=0, it=0, ifuel=0;
+    bool operator==(const PhaseGridCellKey2D& o) const { return ix==o.ix&&iy==o.iy&&ivx==o.ivx&&ivy==o.ivy&&it==o.it&&ifuel==o.ifuel; }
 };
+struct PhaseGridCellHasher2D { std::size_t operator()(const PhaseGridCellKey2D& k) const; };
+struct PhaseGridCellStats2D { int count=0; int spawned=0; int pruned=0; int density_evaluations=0; };
 
-struct PhaseGridCellHasher2D {
-    std::size_t operator()(const PhaseGridCellKey2D& k) const;
-};
-
-struct PhaseGridCellStats2D {
-    int count = 0;
-    int pruned_count = 0;
-    int offspring_spawned = 0;
-    std::uint64_t best_path_id = 0;
-    double best_score = 1.0e300;
-};
-
-struct PhaseGridDisplayPoint2D {
-    State2D state_center;
-    double time_s = 0.0;
-    double remaining_delta_v_m_s = 0.0;
-    int count = 0;
-    int pruned_count = 0;
-    int offspring_spawned = 0;
-    double best_score = 0.0;
-};
-
-struct LiveTracerPoint2D {
-    std::uint64_t path_id = 0;
-    State2D state;
-    double time_s = 0.0;
-    double delta_v_used_m_s = 0.0;
-    double remaining_propellant_kg = 0.0;
-    bool continuous_thrusting = false;
-    bool impulse_fired = false;
-};
-
-struct ReachDiagnosticPoint2D {
-    double time_s = 0.0;
-    double radius_m = 0.0;
-    double speed_m_s = 0.0;
-    double radial_velocity_m_s = 0.0;
-    double potential_J_kg = 0.0;
-    double specific_energy_J_kg = 0.0;
-    double x_m = 0.0;
-    double y_m = 0.0;
-    double vx_m_s = 0.0;
-    double vy_m_s = 0.0;
+struct ReachCluster2D {
+    int id = -1;
+    std::string label;
+    std::vector<std::uint64_t> path_ids;
+    double min_miss_distance_m = 0.0;
+    double min_relative_speed_m_s = 0.0;
+    double min_delta_v_m_s = 0.0;
+    double min_time_s = 0.0;
 };
 
 struct LiveTracerFrame2D {
     double time_s = 0.0;
     std::vector<State2D> live_states;
+    std::vector<int> live_burn_counts;
+    std::vector<double> live_remaining_delta_v_m_s;
+    // True while a live tracer is applying continuous thrust in this frame.
+    std::vector<bool> live_thrusting;
+    std::vector<double> live_thrust_accel_m_s2;
+    double delta_v_budget_m_s = 0.0;
     std::vector<State2D> pruned_states;
     std::vector<State2D> success_states;
-    std::vector<LiveTracerPoint2D> live_points;
-    std::vector<LiveTracerPoint2D> pruned_points;
-    std::vector<LiveTracerPoint2D> success_points;
-    std::vector<PhaseGridDisplayPoint2D> phase_grid_points;
-    std::vector<ReachPath2D> live_path_previews;
+    std::vector<ReachBody2D> bodies;
     std::size_t occupied_cells = 0;
     std::size_t total_spawned = 0;
-    std::size_t active_tracers = 0;
-    std::size_t pruned_this_frame = 0;
-    std::size_t successes_this_frame = 0;
-    std::size_t offspring_spawned_this_frame = 0;
-    std::size_t impulse_burns_this_frame = 0;
-    std::size_t continuous_burns_this_frame = 0;
-    std::size_t boundary_kept_this_frame = 0;
-    std::size_t boundary_pruned_this_frame = 0;
+    std::size_t total_pruned = 0;
+    std::size_t total_terminated = 0;
+    double progress_01 = 0.0;
+    std::string stage;
 };
 
 struct ReachabilitySearchResult2D {
     ReachabilitySearchConfig2D config;
-    std::vector<ReachPath2D> ranked_paths;
-    std::vector<ReachPath2D> pruned_paths;
+    State2D start_state;
+    std::vector<ReachBody2D> start_bodies;
+    std::vector<ReachPath2D> successful_paths;
+    std::vector<ReachPath2D> near_miss_paths;
+    // Routes that ended because of impact, explicit pruning, or another terminal condition.
+    // They remain available for inspection in Trajectory Archive.
+    std::vector<ReachPath2D> terminated_paths;
+    std::vector<ReachCluster2D> clusters;
     std::unordered_map<PhaseGridCellKey2D, PhaseGridCellStats2D, PhaseGridCellHasher2D> occupied_cells;
     LiveTracerFrame2D final_live_frame;
-
-    // New public-facing output. GUI and downstream tools should consume this
-    // instead of interpreting raw tracer events/classification strings.
-    TrajectorySearchSummary2D search_summary;
 };
 
 using ReachLiveCallback2D = std::function<void(const LiveTracerFrame2D&)>;
 
-ReachabilityProblem2D make_reachability_problem_from_universe(
-    const Universe& universe,
-    int spacecraft_index
-);
+ReachabilityProblem2D make_reachability_problem_from_universe(const Universe& universe, int source_index);
+ReachabilityProblem2D propagate_problem_to_epoch(const ReachabilityProblem2D& problem, double epoch_s, double dt_s, PropagationMethod method=PropagationMethod::VelocityVerlet);
+ReachabilitySearchResult2D run_reachability_search(const ReachabilityProblem2D& problem, const ReachabilitySearchConfig2D& config, ReachLiveCallback2D callback=nullptr, const std::atomic_bool* cancel=nullptr);
+ReachabilitySearchResult2D refine_reachability_paths(const ReachabilityProblem2D& problem, const ReachabilitySearchConfig2D& base, const std::vector<ReachPath2D>& seeds, int refinement_factor, ReachLiveCallback2D callback=nullptr, const std::atomic_bool* cancel=nullptr);
+std::vector<ReachPath2D> nearby_paths(const ReachPath2D& reference, const std::vector<ReachPath2D>& all, double normalized_radius, std::size_t limit=100);
 
-void precompute_reach_body_ephemerides(
-    ReachabilityProblem2D& problem,
-    double max_time_s,
-    double dt_s
-);
-
-// Public helpers for the Qt reachability renderer/diagnostics. They use the
-// exact same ephemeris lookup as the ray integrator, so drawn Moon/Earth/etc.
-// positions match the gravity-source positions used by every ray.
-Vec2 reach_body_position_at(const ReachBody2D& body, double t_s);
-Vec2 reach_body_velocity_at(const ReachBody2D& body, double t_s);
-
-ReachabilitySearchResult2D run_reachability_search(
-    const ReachabilityProblem2D& problem,
-    const ReachabilitySearchConfig2D& config,
-    ReachLiveCallback2D live_callback = nullptr
-);
-
-PhaseGridCellKey2D make_phase_grid_key(
-    const State2D& state,
-    double time_s,
-    double remaining_delta_v_m_s,
-    const ReachGridConfig2D& grid
-);
-
-std::string reach_control_mode_name(ReachControlMode2D mode);
-std::string reach_thrust_arc_mode_name(ReachThrustArcMode2D mode);
-std::string reach_orbital_energy_burn_mode_name(ReachOrbitalEnergyBurnMode2D mode);
-std::string reach_pruning_mode_name(ReachPruningMode2D mode);
-std::string reach_phase_grid_frame_mode_name(ReachPhaseGridFrameMode2D mode);
-std::string reach_initial_set_mode_name(ReachInitialSetMode2D mode);
-std::string reach_search_focus_name(ReachSearchFocus2D mode);
-std::string reach_rank_metric_name(ReachRankMetric2D metric);
 std::string reach_event_kind_name(ReachEventKind kind);
 std::string classify_reach_path(const ReachPath2D& path);
-
-ReachRouteRefinement2D make_refinement_from_path(
-    const ReachPath2D& path,
-    double position_sigma_m = 50.0e3,
-    double velocity_sigma_m_s = 5.0
-);
-
-std::vector<ReachDiagnosticPoint2D> compute_reach_diagnostics(
-    const ReachPath2D& path,
-    const ReachabilityProblem2D& problem,
-    int reference_body_index = -1
-);
-
-ReachDiagnosticPoint2D compute_reach_diagnostic_point(
-    const State2D& state,
-    double time_s,
-    const ReachabilityProblem2D& problem,
-    int reference_body_index = -1
-);
-
-double total_specific_potential(
-    const State2D& state,
-    double time_s,
-    const ReachabilityProblem2D& problem
-);
-
-double local_specific_orbital_energy_at_time(
-    const State2D& state,
-    double time_s,
-    const ReachabilityProblem2D& problem,
-    int reference_body_index
-);
-
-double local_two_body_energy(
-    const State2D& spacecraft,
-    const ReachBody2D& body
-);
-
-int strongest_reach_body_index(
-    const std::vector<ReachBody2D>& bodies,
-    const Vec2& position_m
-);
 
 } // namespace astrodyn

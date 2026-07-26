@@ -80,6 +80,9 @@ void SpaceObject::setCollisionEnabled(bool enabled) { collisionEnabled_ = enable
 bool SpaceObject::isTrailEnabled() const { return trailEnabled_; }
 void SpaceObject::setTrailEnabled(bool enabled) { trailEnabled_ = enabled; }
 
+bool SpaceObject::isVisible() const { return visible_; }
+void SpaceObject::setVisible(bool visible) { visible_ = visible; }
+
 float SpaceObject::drawRadiusPx() const { return drawRadiusPx_; }
 
 void SpaceObject::setDrawRadiusPx(float r) {
@@ -97,6 +100,13 @@ void SpaceObject::setColor(int r, int g, int b) {
 }
 
 const std::vector<Vec2>& SpaceObject::trail() const { return trail_m_; }
+
+void SpaceObject::setTrail(const std::vector<Vec2>& trail_m) {
+    trail_m_ = trail_m;
+    constexpr std::size_t maxTrailPoints = 4000;
+    if (trail_m_.size() > maxTrailPoints)
+        trail_m_.erase(trail_m_.begin(), trail_m_.begin() + static_cast<long>(trail_m_.size() - maxTrailPoints));
+}
 
 void SpaceObject::clearTrail() {
     trail_m_.clear();
