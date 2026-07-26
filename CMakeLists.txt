@@ -36,8 +36,10 @@ if(Qt6_FOUND)
 
     target_link_libraries(meridian PRIVATE Meridian::Core Qt6::Widgets)
 
-    # Install the desktop application into the root of the release package.
-    install(TARGETS meridian RUNTIME DESTINATION .)
+    # CPack's NSIS shortcut generation expects application executables in bin/.
+    # Keep the executable and Qt runtime DLLs together so Start Menu, desktop,
+    # and finish-page launch shortcuts all resolve to the installed application.
+    install(TARGETS meridian RUNTIME DESTINATION bin)
 
     # On Windows, let Qt collect the DLLs and platform plugins required by the
     # executable. CPack uses this install tree for both the portable ZIP and
@@ -90,7 +92,7 @@ if(WIN32)
     set(CPACK_NSIS_PACKAGE_NAME "Meridian")
     set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
     set(CPACK_NSIS_MODIFY_PATH OFF)
-    set(CPACK_NSIS_MUI_FINISHPAGE_RUN "meridian.exe")
+    set(CPACK_NSIS_MUI_FINISHPAGE_RUN "bin\\meridian.exe")
     set(CPACK_CREATE_DESKTOP_LINKS "meridian")
 endif()
 
