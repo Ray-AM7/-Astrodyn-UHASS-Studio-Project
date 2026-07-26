@@ -1,11 +1,12 @@
 # Windows release packaging
 
-Meridian uses Qt's deployment support and CPack to generate two Windows downloads:
+Meridian uses Qt deployment support and CPack's NSIS generator to produce one public Windows download:
 
-- `Meridian-Windows-x64.zip`: portable package; extract it and run `meridian.exe`.
-- `Meridian-Windows-x64.exe`: one-file installer; install Meridian and launch it from the Start menu or desktop shortcut.
+- `Meridian-Windows-x64.exe`
 
-The installed application still contains Qt runtime DLLs beside `meridian.exe`. This is the normal Qt deployment model. Producing one self-contained runtime executable would require a separate static Qt build and is not the recommended release path for this project.
+The file is a normal Windows installer. It installs `meridian.exe` together with the Qt runtime DLLs and plugins the application requires, creates a desktop shortcut, and includes an uninstaller.
+
+The release page will still display GitHub's automatic **Source code (zip)** and **Source code (tar.gz)** entries. Those are source archives, not the application. The only Meridian app download is `Meridian-Windows-x64.exe`.
 
 ## Local Windows build
 
@@ -14,7 +15,7 @@ Install:
 1. Visual Studio 2022 with **Desktop development with C++**.
 2. CMake.
 3. Qt 6 for **MSVC 2022 64-bit**.
-4. NSIS, only if you want the installer EXE.
+4. NSIS 3.03 or newer.
 
 Open PowerShell in the repository root and run:
 
@@ -22,26 +23,38 @@ Open PowerShell in the repository root and run:
 ./scripts/package_windows.ps1 -QtRoot "C:/Qt/6.8.3/msvc2022_64"
 ```
 
-The script configures a 64-bit Release build, runs the regression tests, deploys the Qt runtime, and writes the release files to `dist/`.
+The script configures a 64-bit Release build, runs the regression tests, deploys the Qt runtime, and writes this installer to `dist/`:
 
-To create only the portable ZIP when NSIS is unavailable, run the same command. The script automatically skips the installer.
+```text
+dist/Meridian-Windows-x64.exe
+```
+
+Packaging fails rather than silently falling back to a ZIP when NSIS is missing.
 
 ## Automated GitHub release
 
-The repository includes `.github/workflows/windows-release.yml`.
+The repository includes `.github/workflows/windows-release.yml`. It intentionally runs on `windows-2022` to match the MSVC 2022 Qt package.
 
-To test it without publishing a release:
-
-1. Open the repository's **Actions** page.
-2. Select **Windows Release**.
-3. Choose **Run workflow**.
-4. Download the generated artifact after the workflow finishes.
-
-To publish a public release:
+To publish a release:
 
 ```bash
-git tag -a v0.1.0 -m "Meridian v0.1.0"
-git push origin v0.1.0
+git tag -a v0.1.4 -m "Meridian v0.1.4"
+git push origin v0.1.4
 ```
 
-The workflow builds and tests Meridian on Windows, creates the portable ZIP and installer EXE, and attaches both files to a GitHub Release.
+The workflow:
+
+1. installs Qt and NSIS;
+2. builds Meridian with Visual Studio 2022;
+3. runs the regression tests;
+4. creates `Meridian-Windows-x64.exe`;
+5. uploads that installer as the workflow artifact;
+6. attaches the same installer to the tagged GitHub Release.
+
+The stable direct-download URL is:
+
+```text
+https://github.com/OWNER/REPOSITORY/releases/latest/download/Meridian-Windows-x64.exe
+```
+
+Replace `OWNER/REPOSITORY` with the actual GitHub path.

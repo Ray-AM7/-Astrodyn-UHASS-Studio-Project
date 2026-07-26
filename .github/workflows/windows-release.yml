@@ -11,11 +11,11 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
 
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
@@ -24,27 +24,53 @@ jobs:
           arch: "win64_msvc2022_64"
           cache: true
 
-      - name: Install NSIS
+      - name: Install and verify NSIS
         shell: powershell
-        run: choco install nsis -y --no-progress
+        run: |
+          choco install nsis -y --no-progress
 
-      - name: Build, test, and package
+          $candidates = @(
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe",
+            "C:\ProgramData\chocolatey\bin\makensis.exe"
+          )
+          $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) {
+            $makensis = Get-ChildItem "C:\ProgramData\chocolatey\lib" `
+              -Filter makensis.exe -File -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $makensis) { throw "NSIS installation did not provide makensis.exe." }
+
+          $nsisDirectory = Split-Path -Parent $makensis
+          $nsisDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $makensis /VERSION
+
+      - name: Build, test, and create installer
         shell: powershell
         run: ./scripts/package_windows.ps1 -QtRoot "$env:QT_ROOT_DIR"
 
-      - name: Upload workflow artifacts
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v6
         with:
-          name: Meridian-Windows-x64
-          path: |
-            dist/*.zip
-            dist/*.exe
+          name: Meridian-Windows-x64-Installer
+          path: dist/Meridian-Windows-x64.exe
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
+      - name: Publish installer to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $assets = Get-ChildItem dist -File | Where-Object { $_.Extension -in ".zip", ".exe" } | ForEach-Object { $_.FullName }
-          gh release create "${{ github.ref_name }}" $assets --generate-notes --title "Meridian ${{ github.ref_name }}"
+          $tag = "${{ github.ref_name }}"
+          $installer = (Resolve-Path "dist/Meridian-Windows-x64.exe").Path
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $installer --clobber
+          } else {
+            gh release create $tag $installer `
+              --generate-notes `
+              --title "Meridian $tag"
+          }

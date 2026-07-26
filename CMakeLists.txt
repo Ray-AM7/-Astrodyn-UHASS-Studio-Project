@@ -72,9 +72,8 @@ if(BUILD_TESTING)
     )
 endif()
 
-# Release packaging. On Windows this creates:
-#   - a portable ZIP containing Meridian.exe and its Qt runtime dependencies;
-#   - a one-file NSIS installer when NSIS is installed.
+# Release packaging. On Windows this creates one downloadable NSIS installer.
+# The installer deploys Meridian.exe together with the Qt runtime files it needs.
 set(CPACK_PACKAGE_NAME "Meridian")
 set(CPACK_PACKAGE_VENDOR "Meridian")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
@@ -85,12 +84,13 @@ set(CPACK_PACKAGE_INSTALL_DIRECTORY "Meridian")
 set(CPACK_PACKAGE_EXECUTABLES "meridian" "Meridian")
 
 if(WIN32)
-    set(CPACK_GENERATOR "ZIP;NSIS")
+    set(CPACK_GENERATOR "NSIS")
     set(CPACK_PACKAGE_FILE_NAME "Meridian-Windows-x64")
     set(CPACK_NSIS_DISPLAY_NAME "Meridian")
     set(CPACK_NSIS_PACKAGE_NAME "Meridian")
     set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
     set(CPACK_NSIS_MODIFY_PATH OFF)
+    set(CPACK_NSIS_MUI_FINISHPAGE_RUN "meridian.exe")
     set(CPACK_CREATE_DESKTOP_LINKS "meridian")
 endif()
 

@@ -20,3 +20,6 @@ __pycache__/
 
 dist/
 CMakeUserPresets.json
+
+# Windows downloaded-file metadata sidecars
+*Zone.Identifier*

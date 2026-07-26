@@ -38,12 +38,11 @@ Load one or more archived routes into the same universe, replay them from their 
 
 ## Download for Windows
 
-Windows users do not need CMake, Qt, or a compiler. Download the latest release and choose either:
+Windows users do not need CMake, Qt, or a compiler. Download and run the single installer:
 
-- **Installer:** run `Meridian-Windows-x64.exe`.
-- **Portable:** extract `Meridian-Windows-x64.zip` and double-click `meridian.exe`.
+- **`Meridian-Windows-x64.exe`**
 
-Release packaging instructions are in [`docs/WINDOWS_RELEASE.md`](docs/WINDOWS_RELEASE.md).
+The installer includes Meridian and all required Qt runtime files. Release packaging instructions are in [`docs/WINDOWS_RELEASE.md`](docs/WINDOWS_RELEASE.md).
 
 ## Build
 
